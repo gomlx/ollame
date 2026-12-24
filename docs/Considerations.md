@@ -14,17 +14,15 @@ We chose a simple, zero-dependency INI-like `key = value` format (with `#` comme
 - **Per-model config lookup**: Given a model name or alias (e.g., `qwen3.5:4b` or `ggml-org/Qwen3.5-4B-GGUF:Q4_K_M`), we look up `<configDir>/<sanitized-alias>.conf` first, then `<configDir>/<sanitized-repo-spec>.conf` (replacing `/` and `:` with `--`, e.g., `ggml-org--Qwen3.5-4B-GGUF--Q4_K_M.conf`), so users can configure either by short alias or canonical HuggingFace ID.
 - **Question**: Would you prefer JSON, TOML (e.g. `BurntSushi/toml`), or keeping this zero-dependency `key = value` `.conf` format?
 
-## Backend Registration & Avoiding XLA
+## Backend Registration (No XLA or ONNX)
 
-Because XLA does not support dynamic shapes, `cmd/ollame` deliberately does **not** import `github.com/gomlx/gomlx/backends/default` (which registers `xla` and sets it as default). Instead, `cmd/ollame` directly registers:
+Ollame intentionally links only dynamic-shape native GoMLX backends and excludes both `xla` (no dynamic shape support) and `onnx`:
 
-- `"go"` (`github.com/gomlx/compute/gobackend`) on all platforms
-- `"cuda"` (`github.com/gomlx/compute-cuda`) on Linux/Windows (`amd64`/`arm64`, excluded with `-tags=nocuda`)
-- `"mlx"` (`github.com/gomlx/go-darwinml/mlx`, used as `"mlx:dynamic"`) on macOS (`darwin/arm64`, excluded with `-tags=nomlx`)
+- `"go"` (`github.com/gomlx/compute/gobackend`) on all platforms (`cmd/ollame/backends.go`)
+- `"cuda"` (`github.com/gomlx/compute-cuda`) on Linux (`amd64`/`arm64`) and Windows (`amd64`) in `cmd/ollame/backends_cuda.go` guarded by `//go:build ((linux && (amd64 || arm64)) || (windows && amd64)) && !nocuda`
+- `"mlx"` (`github.com/gomlx/go-darwinml/mlx`, used as `"mlx:dynamic"`) on macOS (`darwin/arm64`) in `cmd/ollame/backends_mlx.go` guarded by `//go:build darwin && arm64 && !nomlx`
 
 When `GOMLX_BACKEND` and `server.conf`'s `backend` are unset (or set to `"auto"`), Ollame probes `"cuda"` first (if registered and a CUDA GPU is available), then `"mlx:dynamic"` on Apple Silicon, and falls back to `"go"`.
-
-- **Question**: Should we also support `"onnx"` (`compute-onnx`) via an opt-in build tag `-tags=onnx`, or keep it strictly to `cuda` / `mlx:dynamic` / `go` for now?
 
 ## Built-in Friendly Model Aliases
 
