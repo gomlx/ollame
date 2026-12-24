@@ -151,6 +151,21 @@ func (e *Engine) Unload(name string) bool {
 	return true
 }
 
+// RegisterRunner installs a pre-constructed [ModelRunner] under the given model name or alias
+// (resolving through the registry). This is primarily intended for custom runners and unit tests.
+func (e *Engine) RegisterRunner(name string, runner ModelRunner) {
+	repoSpec, _ := e.registry.Resolve(name)
+	now := time.Now()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.loaded[repoSpec] = &loadedSlot{
+		repoSpec:  repoSpec,
+		runner:    runner,
+		lastUsed:  now,
+		keepAlive: -1, // Never auto-evict externally registered runners.
+	}
+}
+
 // Generate executes a text completion request, loading the model on demand if needed.
 func (e *Engine) Generate(
 	ctx context.Context,

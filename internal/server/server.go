@@ -56,6 +56,12 @@ func (s *Server) registerRoutes() {
 	// Ollame-specific KV-cache management endpoints.
 	s.mux.HandleFunc("GET /api/ollame/cache", s.handleCacheStats)
 	s.mux.HandleFunc("DELETE /api/ollame/cache", s.handleCacheClear)
+
+	// OpenAI-compatible API endpoints (used by lm_eval, OpenAI SDKs, etc.).
+	s.mux.HandleFunc("GET /v1/models", s.handleOpenAIModels)
+	s.mux.HandleFunc("GET /v1/models/{model...}", s.handleOpenAIModel)
+	s.mux.HandleFunc("POST /v1/completions", s.handleOpenAICompletions)
+	s.mux.HandleFunc("POST /v1/chat/completions", s.handleOpenAIChatCompletions)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {

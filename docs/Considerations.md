@@ -60,13 +60,11 @@ We implement the core Ollama REST API:
 - `POST /api/generate` (streaming NDJSON & non-streaming JSON)
 - `POST /api/chat` (streaming NDJSON & non-streaming JSON, multi-turn chat templating, `<think>...</think>` separation)
 - `POST /api/embed` (for sentence-embedding models supported by `go-huggingface/models/transformer`, demonstrating extensibility!)
+- OpenAI-compatible endpoints (`GET /v1/models`, `GET /v1/models/{model}`, `POST /v1/completions`, `POST /v1/chat/completions`, both streaming SSE and non-streaming JSON) so tools like `lm_eval` and OpenAI SDKs work out of the box.
 
 Not implemented yet (intentionally kept simple for this demo):
 - `POST /api/create` (Modelfile creation), `POST /api/copy`, `POST /api/push`, `/api/blobs/*`
-- OpenAI-compatible `/v1/chat/completions` endpoint (easy to add later as a thin wrapper over `engine.Chat`).
 - Tool calling JSON parsing (`tool_calls`).
-
-- **Question**: Would you like `/v1/chat/completions` added as well, or stick strictly to the Ollama `/api/*` protocol for now?
 
 ## Model Discovery in `GET /api/tags` and `ollame list`
 

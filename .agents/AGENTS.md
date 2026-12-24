@@ -26,7 +26,8 @@ ollame/
 ├── go.mod                     # module github.com/gomlx/ollame
 ├── docs/
 │   ├── CHANGELOG.md           # Project changelog (update on every notable change)
-│   └── Considerations.md      # Design trade-offs and open questions
+│   ├── Considerations.md      # Design trade-offs and open questions
+│   └── benchmarks/            # Reproducible lm_eval GSM8K harness and CUDA benchmark reports
 ├── client/                    # Public Go HTTP client library for Ollame / Ollama APIs
 │   ├── client.go
 │   ├── types.go
@@ -44,7 +45,7 @@ ollame/
     ├── kvstore/               # Prefix KV-cache (chunk-hashed RAM LRU + disk LRU + slicing)
     ├── registry/              # Model resolution, aliases, go-huggingface/hub wrapper, metadata JSON
     ├── engine/                # Extensible ModelRunner, LLMRunner, chat templates, thinking parser, keep-alive
-    └── server/                # Ollama-compatible HTTP API server (net/http)
+    └── server/                # Ollama-compatible (/api/*) + OpenAI-compatible (/v1/*) HTTP API server
 ```
 
 ---
