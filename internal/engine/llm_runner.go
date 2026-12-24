@@ -117,6 +117,9 @@ func loadLLMRunner(
 	store.SetParams(map[string]any{
 		layers.ParamQuantizedMatmul: true,
 	})
+	// Preserve store variables across multiple compiled executors (pos-0 prefill, pos>0 KV-cache
+	// resume prefill, decode, logits decode, and optional draft model) when donating weights!
+	store.WithKeepUnusedOnDonate(true)
 
 	slog.Info("loading model weights",
 		"model", displayName,
@@ -378,7 +381,7 @@ func (r *LLMRunner) ShowInfo() ShowInfo {
 		"ollame.repo_spec":          r.meta.RepoSpec,
 		"ollame.backend":            r.backend.Description(),
 		"ollame.chat_template_kind": r.template.Name,
-		"ollame.kv_cache_sliceable": r.kvCfg.IsSliceable(r.numCtx),
+		"ollame.kv_cache_sliceable": r.kvCfg.IsSliceable(1),
 	}
 	if r.drafter != nil {
 		info["ollame.draft_model"] = r.meta.DraftGGUFFile
@@ -514,6 +517,13 @@ func (r *LLMRunner) runPrompt(
 			initKV = nil
 			initPos = 0
 			hitTier = kvstore.HitNone
+		} else {
+			slog.Debug("kvstore lookup",
+				"model", r.meta.Name,
+				"prompt_tokens", len(promptIDs),
+				"cached_prefix", initPos,
+				"tier", hitTier,
+			)
 		}
 	}
 
@@ -525,6 +535,8 @@ func (r *LLMRunner) runPrompt(
 		decodeOpts.OnKVCacheCheckpoint = func(committedTokens []int32, kv kvcache.KVCacheTensors) {
 			if err := r.kvStore.Put(r.kvCfg, r.kvFingerprint, committedTokens, kv); err != nil {
 				slog.Warn("kvstore put failed", "model", r.meta.Name, "tokens", len(committedTokens), "error", err)
+			} else {
+				slog.Debug("kvstore checkpoint saved", "model", r.meta.Name, "tokens", len(committedTokens))
 			}
 		}
 	}

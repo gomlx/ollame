@@ -33,7 +33,9 @@ ollame/
 │   └── client_test.go
 ├── cmd/ollame/                # CLI binary (`ollame serve|run|pull|list|ps|show|rm|stop|cache|version`)
 │   ├── main.go
-│   ├── backends.go            # Registers go, cuda, mlx (deliberately excludes xla)
+│   ├── backends.go            # Always links pure-Go "go" backend (excludes xla & onnx)
+│   ├── backends_cuda.go       # Linux/Windows "cuda" backend (//go:build ... && !nocuda)
+│   ├── backends_mlx.go        # macOS "mlx" backend (//go:build darwin && !nomlx)
 │   ├── serve.go
 │   ├── run.go
 │   └── commands.go
@@ -49,8 +51,8 @@ ollame/
 
 ## 3. Architectural Conventions & Subtleties
 
-### Backends (No XLA)
-- `cmd/ollame/backends.go` registers `"go"`, `"cuda"` (Linux/Windows unless `-tags=nocuda`), and `"mlx"` (macOS arm64 unless `-tags=nomlx`). It intentionally does **not** import `gomlx/backends/default` or `go-xla`.
+### Backends (No XLA or ONNX)
+- `cmd/ollame/backends.go` links `"go"` on all platforms, `backends_cuda.go` links `"cuda"` on Linux/Windows (`!nocuda`), and `backends_mlx.go` links `"mlx"` on macOS (`!nomlx`). Both `"xla"` and `"onnx"` are intentionally excluded.
 - Auto-selection prefers `"cuda"` -> `"mlx:dynamic"` -> `"go"`. Override via `GOMLX_BACKEND`, `server.conf`, `<model>.conf`, or `--backend`.
 - Large models like `meta-models/Muse-Glimmer-1.5-30B-GGUF` (~19 GB) require `GOMLX_BACKEND=cuda` (32 GB+ VRAM recommended); smaller models like `ggml-org/Qwen3.5-4B-GGUF:Q4_K_M` run on both `go` (CPU) and `cuda`.
 

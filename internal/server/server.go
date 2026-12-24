@@ -239,6 +239,7 @@ func (s *Server) handleGenerate(w http.ResponseWriter, r *http.Request) {
 			return true
 		})
 		if err != nil {
+			slog.Error("generate failed", "model", req.Model, "error", err)
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -325,6 +326,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			return true
 		})
 		if err != nil {
+			slog.Error("chat failed", "model", req.Model, "error", err)
 			writeError(w, http.StatusInternalServerError, err.Error())
 			return
 		}

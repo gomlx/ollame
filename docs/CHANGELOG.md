@@ -5,4 +5,12 @@ All notable changes to **Ollame** (`github.com/gomlx/ollame`) are documented in 
 ## Unreleased
 
 - 2026-12-24:
-  - Initial repository skeleton with Apache-2.0 license, `go.mod` (`github.com/gomlx/ollame`), agent guidelines (`.agents/AGENTS.md`), design notes (`docs/Considerations.md`), and CLI stub (`cmd/ollame`).
+  - Initial working release of **Ollame** (`github.com/gomlx/ollame`):
+    - **Backends (`cmd/ollame/backends*.go`)**: Links `"go"` on all platforms, `"cuda"` on Linux/Windows (`!nocuda`), and `"mlx"` on macOS (`!nomlx`); intentionally excludes `xla` and `onnx`.
+    - **Configuration (`internal/config`)**: Platform-aware config/cache paths and `server.conf` / `<model>.conf` parser with byte-size and duration helpers and default aliases (`qwen3.5:4b`, `muse-glimmer:30b`).
+    - **Model Registry (`internal/registry`)**: Hugging Face & ModelScope model management via `go-huggingface/hub`, selective GGUF variant + companion DFlash download, per-model metadata JSON under `<cacheDir>/models/`, and auto-discovery of locally cached starter models.
+    - **Prefix KV-Cache (`internal/kvstore`)**: Two-tier RAM + disk LRU prefix cache under `<cacheDir>/<model>/kvcache/` using chained `N`-token SHA-256 block hashes (default `N=512`), supporting lossless slicing for pure-attention models and exact chunk/turn checkpoints for hybrid linear-attention models (Qwen3.5) and wrapped sliding windows.
+    - **Inference Engine (`internal/engine`)**: Extensible `ModelRunner` / `TextGenerator` / `Embedder` architecture, `LLMRunner` powered by GoMLX `ml/zoo/transformer/generate` + auto-loaded DFlash2 speculative drafting, multi-family chat templating (ChatML/Qwen, Muse Glimmer, Gemma 2/3/4, Llama 3), UTF-8-safe incremental stream decoding, streaming `<think>` parser, stop-string buffering, and `keep_alive` eviction.
+    - **HTTP Server & Public Client (`internal/server`, `client`)**: Ollama-compatible REST API (`/`, `/api/version`, `/api/tags`, `/api/ps`, `/api/show`, `/api/pull`, `/api/delete`, `/api/generate`, `/api/chat`, `/api/embed`) plus `/api/ollame/cache`, and a zero-dependency public Go client library (`github.com/gomlx/ollame/client`).
+    - **CLI (`cmd/ollame`)**: `serve`, `run` (interactive REPL + one-shot), `pull`, `list`/`ls`, `ps`, `show`, `stop`, `rm`, `cache`, and `version`.
+    - **Docs & Branding**: Friendly humorous `README.md` with GoMLX badges (including Sponsor) and custom donkey-in-llama-disguise mascot (`docs/ollame-mascot.png`), `.agents/AGENTS.md`, and `docs/Considerations.md`.
