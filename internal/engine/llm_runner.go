@@ -1,0 +1,777 @@
+// Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
+
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gomlx/compute"
+	"github.com/gomlx/compute/dtypes"
+	"github.com/gomlx/go-huggingface/hub"
+	"github.com/gomlx/go-huggingface/models/transformer"
+	"github.com/gomlx/go-huggingface/tokenizers"
+	tapi "github.com/gomlx/go-huggingface/tokenizers/api"
+	"github.com/gomlx/gomlx/core/graph"
+	"github.com/gomlx/gomlx/core/tensors"
+	"github.com/gomlx/gomlx/ml/layers"
+	"github.com/gomlx/gomlx/ml/layers/attention"
+	"github.com/gomlx/gomlx/ml/layers/attention/kvcache"
+	"github.com/gomlx/gomlx/ml/model"
+	"github.com/gomlx/gomlx/ml/zoo/transformer/dflash"
+	"github.com/gomlx/gomlx/ml/zoo/transformer/generate"
+	"github.com/gomlx/gomlx/ml/zoo/transformer/generate/sample"
+	"github.com/gomlx/ollame/internal/config"
+	"github.com/gomlx/ollame/internal/kvstore"
+	"github.com/gomlx/ollame/internal/registry"
+)
+
+// Compile-time interface assertions.
+var (
+	_ ModelRunner   = (*LLMRunner)(nil)
+	_ TextGenerator = (*LLMRunner)(nil)
+	_ Embedder      = (*LLMRunner)(nil)
+)
+
+// LLMRunner runs autoregressive transformer LLMs (and optional sentence embeddings)
+// backed by GoMLX's generate.Generator, optional DFlash2 speculative drafting, and
+// Ollame's two-tier prefix kvstore.
+type LLMRunner struct {
+	mu sync.Mutex
+
+	backend     compute.Backend
+	backendName string
+	store       *model.Store
+	hfModel     *transformer.Model
+	tokenizer   tokenizers.Tokenizer
+	kvCfg       *kvcache.KVCache
+	gen         *generate.Generator
+	drafter     *dflash.Drafter
+	embedExec   *model.Exec
+	kvStore     *kvstore.Store
+
+	meta          registry.ModelMeta
+	modelCfg      *config.ModelConfig
+	template      ChatTemplate
+	rawTemplate   string
+	defaultSystem string
+	numCtx        int
+	kvFingerprint string
+	stopTokenIDs  []int
+	memoryBytes   int64
+	loadDuration  time.Duration
+}
+
+func loadLLMRunner(
+	ctx context.Context,
+	backend compute.Backend,
+	backendName string,
+	paths config.Paths,
+	serverCfg *config.ServerConfig,
+	modelCfg *config.ModelConfig,
+	reg *registry.Registry,
+	displayName, repoSpec string,
+) (*LLMRunner, error) {
+	loadStart := time.Now()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	repo := hub.New(repoSpec).WithProgressBar(false)
+	if err := repo.DownloadInfo(false); err != nil {
+		return nil, fmt.Errorf("loading repo metadata for %q: %w", repoSpec, err)
+	}
+
+	hfModel, err := transformer.LoadModel(repo)
+	if err != nil {
+		return nil, fmt.Errorf("loading transformer config for %q: %w", repoSpec, err)
+	}
+
+	hfModel.WithCausalMask(true).WithMMap(false).WithOnlyLastTokenLogits(true)
+	if modelCfg.DType != "" {
+		dt, err := parseFloatDType(modelCfg.DType)
+		if err != nil {
+			return nil, fmt.Errorf("model %q dtype: %w", displayName, err)
+		}
+		if dt != dtypes.InvalidDType {
+			hfModel.WithDType(dt)
+		}
+	}
+	if modelCfg.KVDType != "" {
+		dt, err := parseFloatDType(modelCfg.KVDType)
+		if err != nil {
+			return nil, fmt.Errorf("model %q kv_dtype: %w", displayName, err)
+		}
+		if dt != dtypes.InvalidDType {
+			hfModel.WithKVCacheDType(dt)
+		}
+	}
+
+	store := model.NewStore()
+	store.SetParams(map[string]any{
+		layers.ParamQuantizedMatmul: true,
+	})
+
+	slog.Info("loading model weights",
+		"model", displayName,
+		"repo", repoSpec,
+		"backend", backend.Name(),
+		"gguf", hfModel.GGUFFile(),
+	)
+	if err := hfModel.LoadStore(backend, store); err != nil {
+		return nil, fmt.Errorf("loading weights for %q: %w", repoSpec, err)
+	}
+
+	var totalWeightBytes int64
+	for v := range store.IterVariables() {
+		totalWeightBytes += v.Shape().ByteSize()
+	}
+	if backend.Name() == "go" && totalWeightBytes > 10<<30 {
+		slog.Warn("loading a large model on the CPU 'go' backend — consider GOMLX_BACKEND=cuda",
+			"model", displayName,
+			"weight_bytes", totalWeightBytes,
+		)
+	}
+
+	// Optional DFlash / DFlash2 speculative draft model.
+	var (
+		drafter           *dflash.Drafter
+		draftTargetLayers []int
+		draftGGUF         string
+	)
+	draftSetting := strings.TrimSpace(modelCfg.Draft)
+	if draftSetting == "" {
+		draftSetting = strings.TrimSpace(serverCfg.Draft)
+	}
+	draftLower := strings.ToLower(draftSetting)
+	draftDisabled := draftSetting == "" || draftLower == "none" || draftLower == "off" || draftLower == "false"
+	draftAuto := draftLower == "auto" || draftLower == "#auto"
+
+	// Populate KV cache config once to check whether linear-attention layers are present
+	// (speculative draft decoding currently requires pure attention layers).
+	kvCfg := hfModel.KVCacheConfig()
+	tm := hfModel.CreateGoMLXModel(store.RootScope())
+	tm.PopulateKVCacheConfigs()
+
+	if !draftDisabled && !kvCfg.HasLinearLayers() && (!draftAuto || len(hfModel.DraftGGUFFiles()) > 0) {
+		var (
+			dflashModel *transformer.DFlashModel
+			dErr        error
+		)
+		switch {
+		case draftAuto:
+			dflashModel, dErr = hfModel.LoadDFlash(nil)
+		case strings.HasSuffix(draftLower, ".gguf") && !strings.Contains(draftSetting, "/"):
+			dflashModel, dErr = hfModel.LoadDFlash(nil, draftSetting)
+		default:
+			dflashModel, dErr = hfModel.LoadDFlash(hub.New(draftSetting).WithProgressBar(false))
+		}
+		if dErr != nil {
+			slog.Warn("could not load speculative draft model, continuing without drafting",
+				"model", displayName, "draft", draftSetting, "error", dErr)
+		} else {
+			if err := dflashModel.LoadStore(backend, store); err != nil {
+				slog.Warn("failed loading draft weights, continuing without drafting",
+					"model", displayName, "error", err)
+			} else {
+				store.WithKeepUnusedOnDonate(true)
+				dflashGoMLX := dflashModel.CreateGoMLXModel(hfModel, store)
+				blockSize := dflashModel.BlockSize()
+				if modelCfg.DraftBlock >= 2 {
+					blockSize = modelCfg.DraftBlock
+					dflashGoMLX.WithBlockSize(blockSize)
+				}
+				// Reserve SlidingWindow + blockSize on LocalLayers so multi-token verify never wraps over live tokens.
+				hfModel.WithDraftBlockSize(blockSize)
+				// Refresh KV cache config with updated local sliding window cap.
+				tm = hfModel.CreateGoMLXModel(store.RootScope())
+				tm.PopulateKVCacheConfigs()
+				kvCfg = hfModel.KVCacheConfig()
+
+				drafter = dflash.NewDrafter(dflashGoMLX).WithDonateStore(true)
+				draftTargetLayers = dflashModel.TargetLayerIDs()
+				draftGGUF = dflashModel.GGUFFile
+				slog.Info("loaded DFlash speculative drafter",
+					"model", displayName, "draft", draftGGUF, "block_size", blockSize)
+			}
+		}
+	}
+
+	// Determine effective context window.
+	numCtx := serverCfg.DefaultNumCtx
+	if modelCfg.NumCtx > 0 {
+		numCtx = modelCfg.NumCtx
+	}
+	if hfModel.Config.MaxPositionEmbeddings > 0 && numCtx > hfModel.Config.MaxPositionEmbeddings {
+		numCtx = hfModel.Config.MaxPositionEmbeddings
+	}
+	if numCtx < 128 {
+		numCtx = 4096
+	}
+	if int(attention.GlobalLayer) < len(kvCfg.MaxSeqLenPerLayerType) && kvCfg.MaxSeqLenPerLayerType[int(attention.GlobalLayer)] < numCtx {
+		kvCfg.MaxSeqLenPerLayerType[int(attention.GlobalLayer)] = numCtx
+	}
+
+	tok, err := hfModel.GetTokenizer()
+	if err != nil {
+		if drafter != nil {
+			drafter.Finalize()
+		}
+		return nil, fmt.Errorf("loading tokenizer for %q: %w", repoSpec, err)
+	}
+
+	rawTmpl, _ := hfModel.ChatTemplate()
+	chatTmpl := DetectChatTemplate(tok, rawTmpl)
+	stopTokenIDs := chatTmpl.StopTokenIDs(tok)
+
+	defaultSystem := resolveDefaultSystem(modelCfg, hfModel)
+
+	// Build GoMLX generate.Generator wrapping hfModel.
+	var gen *generate.Generator
+	if drafter != nil {
+		hiddenFn := generate.KVCacheHiddenModelFn(func(
+			scope *model.Scope,
+			newTokens, position *graph.Node,
+			cache kvcache.KVCacheNodes,
+			onlyLastTokenLogits bool,
+		) (*graph.Node, *graph.Node, kvcache.KVCacheNodes) {
+			return hfModel.ForwardWithHiddenStates(
+				scope, newTokens, position, nil, nil, cache, draftTargetLayers, onlyLastTokenLogits,
+			)
+		})
+		gen = generate.New(hiddenFn).WithDrafter(drafter)
+	} else {
+		cacheFn := generate.KVCacheModelFn(func(
+			scope *model.Scope,
+			newTokens, position *graph.Node,
+			cache kvcache.KVCacheNodes,
+		) (*graph.Node, kvcache.KVCacheNodes) {
+			return hfModel.Forward(scope, newTokens, position, nil, nil, cache)
+		})
+		gen = generate.New(cacheFn)
+	}
+	gen.WithKVCache(kvCfg, tm.NumKVHeads, tm.HeadDim, tm.DType).
+		WithMaxLength(numCtx).
+		WithStrategy(sample.StrategyGreedy).
+		WithDonateStore(true)
+	if len(stopTokenIDs) > 0 {
+		gen.WithStopTokens(stopTokenIDs...)
+	}
+
+	// Set up per-model two-tier prefix KV-cache store.
+	kvDir := paths.ModelKVCacheDir(repoSpec)
+	if serverCfg.KVCacheDir != "" {
+		kvDir = filepath.Join(serverCfg.KVCacheDir, config.SanitizeModelName(repoSpec), "kvcache")
+	}
+	blockSize := serverCfg.KVCacheBlockSize
+	if modelCfg.KVCacheBlockSize > 0 {
+		blockSize = modelCfg.KVCacheBlockSize
+	}
+	maxMem := serverCfg.KVCacheMaxMemory
+	if modelCfg.KVCacheMaxMemory != nil {
+		maxMem = *modelCfg.KVCacheMaxMemory
+	}
+	maxDisk := serverCfg.KVCacheMaxDisk
+	if modelCfg.KVCacheMaxDisk != nil {
+		maxDisk = *modelCfg.KVCacheMaxDisk
+	}
+	kvs, err := kvstore.New(kvstore.Options{
+		Dir:            kvDir,
+		BlockSize:      blockSize,
+		MaxMemoryBytes: maxMem,
+		MaxDiskBytes:   maxDisk,
+	})
+	if err != nil {
+		gen.Finalize()
+		if drafter != nil {
+			drafter.Finalize()
+		}
+		return nil, fmt.Errorf("initializing kvstore for %q: %w", displayName, err)
+	}
+
+	format := "safetensors"
+	if hfModel.IsGGUF() {
+		format = "gguf"
+	}
+	meta := registry.BuildMetaFromModel(
+		displayName, repoSpec, reg.AliasesFor(repoSpec), hfModel,
+		totalWeightBytes, format, hfModel.GGUFFile(), draftGGUF,
+	)
+	_ = reg.SaveMeta(meta)
+
+	kvFingerprint := fmt.Sprintf("v1|repo=%s|gguf=%s|dtype=%s|kvdtype=%s|ctx=%d",
+		repoSpec, hfModel.GGUFFile(), tm.DType, kvCfg.EffectiveDType(tm.DType), numCtx)
+
+	loadDur := time.Since(loadStart)
+	slog.Info("model ready",
+		"model", displayName,
+		"backend", backend.Description(),
+		"template", chatTmpl.Name,
+		"num_ctx", numCtx,
+		"kv_dtype", kvCfg.EffectiveDType(tm.DType),
+		"load_time", loadDur.Round(time.Millisecond),
+	)
+
+	return &LLMRunner{
+		backend:       backend,
+		backendName:   backendName,
+		store:         store,
+		hfModel:       hfModel,
+		tokenizer:     tok,
+		kvCfg:         kvCfg,
+		gen:           gen,
+		drafter:       drafter,
+		kvStore:       kvs,
+		meta:          meta,
+		modelCfg:      modelCfg,
+		template:      chatTmpl,
+		rawTemplate:   rawTmpl,
+		defaultSystem: defaultSystem,
+		numCtx:        numCtx,
+		kvFingerprint: kvFingerprint,
+		stopTokenIDs:  stopTokenIDs,
+		memoryBytes:   totalWeightBytes,
+		loadDuration:  loadDur,
+	}, nil
+}
+
+func resolveDefaultSystem(mc *config.ModelConfig, hfModel *transformer.Model) string {
+	if mc != nil && mc.SystemSet {
+		if mc.System != "#auto" {
+			return mc.System
+		}
+	}
+	prompt, err := hfModel.DefaultSystemPrompt(tokenizers.DefaultSystemPromptOptions{Date: time.Now()})
+	if err != nil {
+		if !errors.Is(err, tokenizers.ErrNoChatTemplate) {
+			slog.Debug("could not extract default system prompt", "error", err)
+		}
+		return ""
+	}
+	return prompt
+}
+
+func (r *LLMRunner) Kind() ModelKind          { return KindLLM }
+func (r *LLMRunner) Meta() registry.ModelMeta { return r.meta }
+func (r *LLMRunner) BackendName() string      { return r.backendName }
+func (r *LLMRunner) MemoryBytes() int64       { return r.memoryBytes }
+
+func (r *LLMRunner) ShowInfo() ShowInfo {
+	caps := []string{"completion"}
+	if r.template.SupportsThinking {
+		caps = append(caps, "thinking")
+	}
+	info := map[string]any{
+		"general.architecture":      r.meta.Architecture,
+		"general.file_type":         r.meta.QuantizationLevel,
+		"llm.context_length":        r.numCtx,
+		"llm.block_count":           r.hfModel.Config.NumHiddenLayers,
+		"llm.embedding_length":      r.hfModel.Config.HiddenSize,
+		"llm.attention.head_count":  r.hfModel.Config.NumAttentionHeads,
+		"llm.attention.head_count_kv": r.hfModel.Config.NumKeyValueHeads,
+		"ollame.repo_spec":          r.meta.RepoSpec,
+		"ollame.backend":            r.backend.Description(),
+		"ollame.chat_template_kind": r.template.Name,
+		"ollame.kv_cache_sliceable": r.kvCfg.IsSliceable(r.numCtx),
+	}
+	if r.drafter != nil {
+		info["ollame.draft_model"] = r.meta.DraftGGUFFile
+		info["ollame.draft_block_size"] = r.drafter.BlockSize()
+	}
+	tmpl := r.rawTemplate
+	if tmpl == "" {
+		tmpl = r.template.Name
+	}
+	return ShowInfo{
+		Meta:         r.meta,
+		Template:     tmpl,
+		System:       r.defaultSystem,
+		Capabilities: caps,
+		ModelInfo:    info,
+	}
+}
+
+func (r *LLMRunner) KVCacheStats() *kvstore.Stats {
+	if r.kvStore == nil {
+		return nil
+	}
+	st := r.kvStore.Stats()
+	return &st
+}
+
+func (r *LLMRunner) ClearKVCache() error {
+	if r.kvStore == nil {
+		return nil
+	}
+	return r.kvStore.Clear()
+}
+
+func (r *LLMRunner) Close() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.gen != nil {
+		r.gen.Finalize()
+		r.gen = nil
+	}
+	if r.drafter != nil {
+		r.drafter.Finalize()
+		r.drafter = nil
+	}
+	if r.embedExec != nil {
+		r.embedExec.Finalize()
+		r.embedExec = nil
+	}
+	if r.kvStore != nil {
+		r.kvStore.Close()
+		r.kvStore = nil
+	}
+	if r.store != nil {
+		r.store.Finalize()
+		r.store = nil
+	}
+}
+
+func (r *LLMRunner) Generate(ctx context.Context, params GenerateParams, onChunk func(StreamChunk) bool) (*GenerationStats, error) {
+	var formatted string
+	if params.Raw {
+		formatted = params.Prompt
+	} else {
+		sys := r.defaultSystem
+		if params.System != "" {
+			sys = params.System
+		}
+		think := params.Think
+		if think == nil && r.modelCfg != nil {
+			think = r.modelCfg.Think
+		}
+		formatted = r.template.FormatSinglePrompt(sys, params.Prompt, think)
+	}
+	return r.runPrompt(ctx, formatted, params.Raw, params.Think, params.Options, onChunk)
+}
+
+func (r *LLMRunner) Chat(ctx context.Context, params ChatParams, onChunk func(StreamChunk) bool) (*GenerationStats, error) {
+	think := params.Think
+	if think == nil && r.modelCfg != nil {
+		think = r.modelCfg.Think
+	}
+	formatted := r.template.FormatChat(params.Messages, r.defaultSystem, think)
+	return r.runPrompt(ctx, formatted, false, think, params.Options, onChunk)
+}
+
+func (r *LLMRunner) runPrompt(
+	ctx context.Context,
+	formattedPrompt string,
+	raw bool,
+	think *bool,
+	rtOpts RuntimeOptions,
+	onChunk func(StreamChunk) bool,
+) (*GenerationStats, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.gen == nil {
+		return nil, fmt.Errorf("model %q is closed", r.meta.Name)
+	}
+
+	totalStart := time.Now()
+	promptIDs := r.encodePrompt(formattedPrompt, raw)
+	if len(promptIDs) == 0 {
+		return nil, fmt.Errorf("prompt tokenized to 0 tokens")
+	}
+
+	effectiveCtx := r.numCtx
+	if rtOpts.NumCtx != nil && *rtOpts.NumCtx > 0 && *rtOpts.NumCtx < effectiveCtx {
+		effectiveCtx = *rtOpts.NumCtx
+	}
+	if len(promptIDs) >= effectiveCtx {
+		// Truncate leading tokens to leave room for at least 1 generated token (matching Ollama).
+		keep := max(effectiveCtx-1, 1)
+		promptIDs = promptIDs[len(promptIDs)-keep:]
+	}
+
+	maxNew := effectiveCtx - len(promptIDs)
+	if rtOpts.NumPredict != nil && *rtOpts.NumPredict > 0 && *rtOpts.NumPredict < maxNew {
+		maxNew = *rtOpts.NumPredict
+	}
+
+	// Look up reusable prefix in two-tier KV-cache.
+	var (
+		initKV    kvcache.KVCacheTensors
+		initPos   int
+		hitTier   kvstore.HitTier
+		lookupErr error
+	)
+	if r.kvStore != nil {
+		initKV, initPos, hitTier, lookupErr = r.kvStore.Lookup(r.kvCfg, r.kvFingerprint, promptIDs)
+		if lookupErr != nil {
+			slog.Warn("kvstore lookup error, falling back to full prefill", "error", lookupErr)
+			initKV = nil
+			initPos = 0
+			hitTier = kvstore.HitNone
+		}
+	}
+
+	decodeOpts := r.buildDecodeOptions(effectiveCtx, maxNew, rtOpts)
+	decodeOpts.InitialKVCache = initKV
+	decodeOpts.InitialPosition = initPos
+	if r.kvStore != nil {
+		decodeOpts.PrefillChunkSize = r.kvStore.BlockSize()
+		decodeOpts.OnKVCacheCheckpoint = func(committedTokens []int32, kv kvcache.KVCacheTensors) {
+			if err := r.kvStore.Put(r.kvCfg, r.kvFingerprint, committedTokens, kv); err != nil {
+				slog.Warn("kvstore put failed", "model", r.meta.Name, "tokens", len(committedTokens), "error", err)
+			}
+		}
+	}
+
+	// Streaming pipeline: token ID -> StreamDecoder -> StopBuffer -> ThinkParser -> onChunk.
+	stopSet := make(map[int]bool, len(r.stopTokenIDs))
+	for _, id := range r.stopTokenIDs {
+		stopSet[id] = true
+	}
+	decoder := NewStreamDecoder(r.tokenizer)
+	stopBuf := NewStopBuffer(rtOpts.Stop)
+	var thinkParser *ThinkParser
+	if !raw && r.template.SupportsThinking && (think == nil || *think) {
+		thinkParser = NewThinkParser(r.template.ThinkOpenTag, r.template.ThinkCloseTag)
+	}
+
+	stoppedByString := false
+	emitText := func(delta string) bool {
+		if delta == "" {
+			return true
+		}
+		var content, thinking string
+		if thinkParser != nil {
+			content, thinking = thinkParser.Push(delta)
+		} else {
+			content = delta
+		}
+		if (content != "" || thinking != "") && onChunk != nil {
+			return onChunk(StreamChunk{Content: content, Thinking: thinking})
+		}
+		return true
+	}
+
+	decodeOpts.OnToken = func(tok int) bool {
+		if stopSet[tok] {
+			return false
+		}
+		textDelta := decoder.Push(tok)
+		if textDelta == "" {
+			return true
+		}
+		safe, hitStop := stopBuf.Push(textDelta)
+		if !emitText(safe) {
+			return false
+		}
+		if hitStop {
+			stoppedByString = true
+			return false
+		}
+		return true
+	}
+
+	res, err := r.gen.Generate(ctx, r.backend, r.store.RootScope(), promptIDs, decodeOpts)
+	if err != nil {
+		return nil, fmt.Errorf("generating with %q: %w", r.meta.Name, err)
+	}
+
+	// Flush remaining buffered UTF-8 / stop-buffer / think-parser bytes.
+	if !stoppedByString && !res.Cancelled {
+		tail := decoder.Flush()
+		if tail != "" {
+			safe, hitStop := stopBuf.Push(tail)
+			emitText(safe)
+			if hitStop {
+				stoppedByString = true
+			}
+		}
+		if !stoppedByString {
+			if rem := stopBuf.Flush(); rem != "" {
+				emitText(rem)
+			}
+		}
+		if thinkParser != nil {
+			c, th := thinkParser.Flush()
+			if (c != "" || th != "") && onChunk != nil {
+				onChunk(StreamChunk{Content: c, Thinking: th})
+			}
+		}
+	}
+
+	doneReason := "length"
+	switch {
+	case res.StoppedOnEOS || stoppedByString:
+		doneReason = "stop"
+	case res.Cancelled:
+		doneReason = "cancelled"
+	}
+
+	return &GenerationStats{
+		PromptEvalCount:    res.PromptTokens - res.CachedPromptTokens,
+		CachedPromptTokens: res.CachedPromptTokens,
+		PromptEvalDuration: res.PrefillDuration,
+		EvalCount:          res.GeneratedTokens,
+		EvalDuration:       res.DecodeDuration,
+		TotalDuration:      time.Since(totalStart),
+		DoneReason:         doneReason,
+		KVCacheHitTier:     hitTier,
+		DraftAccepted:      res.DraftStats.TokensAccepted,
+		DraftProposed:      res.DraftStats.TokensProposed,
+	}, nil
+}
+
+func (r *LLMRunner) encodePrompt(text string, raw bool) []int32 {
+	// Avoid duplicating BOS when the chat template already prepended an explicit BOS token.
+	addSpecial := raw || r.template.BOSPrefix == ""
+	_ = r.tokenizer.With(tapi.EncodeOptions{AddSpecialTokens: addSpecial})
+	ids := r.tokenizer.Encode(text)
+	_ = r.tokenizer.With(tapi.EncodeOptions{AddSpecialTokens: true})
+
+	out := make([]int32, len(ids))
+	for i, id := range ids {
+		out[i] = int32(id)
+	}
+	return out
+}
+
+func (r *LLMRunner) buildDecodeOptions(effectiveCtx, maxNew int, rt RuntimeOptions) *generate.DecodeOptions {
+	opts := &generate.DecodeOptions{
+		MaxLength:    effectiveCtx,
+		MaxNewTokens: maxNew,
+	}
+
+	// Start with per-model config defaults, then overlay per-request RuntimeOptions.
+	if r.modelCfg != nil {
+		if r.modelCfg.Temperature != nil {
+			t := *r.modelCfg.Temperature
+			opts.Temperature = &t
+		}
+		if r.modelCfg.TopK != nil {
+			k := *r.modelCfg.TopK
+			opts.TopK = &k
+		}
+		if r.modelCfg.TopP != nil {
+			p := *r.modelCfg.TopP
+			opts.TopP = &p
+		}
+		if r.modelCfg.MinP != nil {
+			opts.MinP = *r.modelCfg.MinP
+		}
+		if r.modelCfg.RepeatPenalty != nil {
+			opts.RepeatPenalty = *r.modelCfg.RepeatPenalty
+		}
+	}
+
+	if rt.Temperature != nil {
+		t := float32(*rt.Temperature)
+		opts.Temperature = &t
+	}
+	if rt.TopK != nil {
+		k := *rt.TopK
+		opts.TopK = &k
+	}
+	if rt.TopP != nil {
+		p := float32(*rt.TopP)
+		opts.TopP = &p
+	}
+	if rt.MinP != nil {
+		opts.MinP = float32(*rt.MinP)
+	}
+	if rt.RepeatPenalty != nil {
+		opts.RepeatPenalty = float32(*rt.RepeatPenalty)
+	}
+	if rt.RepeatLastN != nil {
+		opts.RepeatLastN = *rt.RepeatLastN
+	}
+	if rt.Seed != nil {
+		s := uint64(*rt.Seed)
+		opts.Seed = &s
+	}
+
+	// Resolve strategy from temperature/top-p/top-k when not explicitly greedy.
+	if opts.Temperature != nil {
+		if *opts.Temperature <= 0 {
+			s := sample.StrategyGreedy
+			opts.Strategy = &s
+		} else if opts.TopP != nil && *opts.TopP > 0 && *opts.TopP < 1.0 {
+			s := sample.StrategyTopP
+			opts.Strategy = &s
+		} else if opts.TopK != nil && *opts.TopK > 0 {
+			s := sample.StrategyTopK
+			opts.Strategy = &s
+		} else {
+			s := sample.StrategyTemperature
+			opts.Strategy = &s
+		}
+	}
+	return opts
+}
+
+// Embed computes dense sentence embeddings for each input string (supporting /api/embed).
+func (r *LLMRunner) Embed(ctx context.Context, inputs []string) ([][]float32, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.store == nil {
+		return nil, fmt.Errorf("model %q is closed", r.meta.Name)
+	}
+	if r.embedExec == nil {
+		exec, err := r.hfModel.SingleSentenceEmbeddingExec(r.backend, r.store.RootScope())
+		if err != nil {
+			return nil, fmt.Errorf("creating embedding executor for %q: %w", r.meta.Name, err)
+		}
+		r.embedExec = exec
+	}
+
+	results := make([][]float32, len(inputs))
+	for i, text := range inputs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		ids := r.tokenizer.Encode(text)
+		if len(ids) == 0 {
+			ids = []int{0}
+		}
+		i32 := make([]int32, len(ids))
+		for j, id := range ids {
+			i32[j] = int32(id)
+		}
+		tokT := tensors.FromFlatDataAndDimensions(i32, 1, len(i32))
+		seqLenT := tensors.FromValue([]int32{int32(len(i32))})
+		outs, err := r.embedExec.Call(tokT, seqLenT)
+		tokT.FinalizeAll()
+		seqLenT.FinalizeAll()
+		if err != nil {
+			return nil, fmt.Errorf("embedding input %d: %w", i, err)
+		}
+		vec, err := tensors.CopyFlatData[float32](outs[0])
+		outs[0].FinalizeAll()
+		if err != nil {
+			return nil, err
+		}
+		results[i] = vec
+	}
+	return results, nil
+}
+
+func parseFloatDType(s string) (dtypes.DType, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "auto":
+		return dtypes.InvalidDType, nil
+	case "f32", "fp32", "float32":
+		return dtypes.Float32, nil
+	case "f16", "fp16", "float16":
+		return dtypes.Float16, nil
+	case "bf16", "bfloat16":
+		return dtypes.BFloat16, nil
+	default:
+		return dtypes.InvalidDType, fmt.Errorf("unsupported dtype %q (expected f32, f16, or bf16)", s)
+	}
+}
