@@ -3,12 +3,15 @@ module github.com/gomlx/ollame
 go 1.27.4
 
 require (
-	github.com/gomlx/compute v0.1.45
-	github.com/gomlx/go-huggingface v0.4.53
-	github.com/gomlx/gomlx v0.28.52
+	github.com/gomlx/compute v0.1.46-0.20261223171913-b42042e1ff72
+	github.com/gomlx/compute-cuda v0.1.11-0.20261223172749-9476e2a665f7
+	github.com/gomlx/go-darwinml v0.1.24-0.20261223172758-ee9d2f1eaf03
+	github.com/gomlx/go-huggingface v0.4.54-0.20261223173145-d843b17049fa
+	github.com/gomlx/gomlx v0.28.53-0.20261223173035-9cf78564cef9
 )
 
 require (
+	github.com/ebitengine/purego v0.11.3 // indirect
 	github.com/edsrzf/mmap-go v1.2.0 // indirect
 	github.com/eliben/go-sentencepiece v0.7.0 // indirect
 	github.com/go-logr/logr v1.4.3 // indirect
