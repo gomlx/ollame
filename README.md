@@ -138,8 +138,9 @@ max_loaded_models = 1
 default_num_ctx = 4096
 draft = auto
 
-# Prefix KV-cache (chunk-hashed every 512 tokens, RAM + disk LRU)
+# 3-tier prefix KV-cache (chunk-hashed every 512 tokens, VRAM → RAM → async Disk LRU)
 kv_cache_block_size = 512
+kv_cache_max_vram = 512MiB
 kv_cache_max_memory = 2GiB
 kv_cache_max_disk = 16GiB
 
@@ -174,9 +175,9 @@ Ollame is meant to be read and hacked on as a GoMLX demo:
 - `client/` — Public zero-dependency Go HTTP client for Ollame / Ollama.
 - `internal/config/` — Platform-aware config/cache paths and `.conf` parser.
 - `internal/registry/` — Model alias resolution, `go-huggingface/hub` downloads, and per-model JSON metadata.
-- `internal/kvstore/` — Two-tier RAM + disk prefix KV-cache with rolling block hashes and slicing.
+- `internal/kvstore/` — Three-tier (on-device VRAM → host RAM → async disk) prefix KV-cache with rolling block hashes and on-device GoMLX slicing/padding.
 - `internal/engine/` — Extensible `ModelRunner` / `TextGenerator` / `Embedder` interfaces, `LLMRunner` built on GoMLX's `ml/zoo/transformer/generate`, chat templating, streaming `<think>` parser, DFlash2 drafting, and keep-alive eviction.
-- `internal/server/` — Ollama-compatible `net/http` server.
+- `internal/server/` — Ollama-compatible (`/api/*`) and OpenAI-compatible (`/v1/*`) `net/http` server.
 
 See [`docs/Considerations.md`](docs/Considerations.md) for design notes and open questions.
 

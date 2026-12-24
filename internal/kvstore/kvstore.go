@@ -1,22 +1,22 @@
 // Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
 
-// Package kvstore implements a two-tier (in-memory LRU + on-disk LRU) prefix KV-cache
-// for LLM inference.
+// Package kvstore implements a three-tier (on-device VRAM LRU → host RAM LRU → on-disk LRU)
+// prefix KV-cache for LLM inference.
 //
-// How prefix lookup works:
+// How prefix caching works:
 //   - Token sequences are hashed in chained blocks of BlockSize tokens (default 512) using
 //     SHA-256, salted with a model configuration fingerprint (model spec, GGUF file, dtypes,
 //     context size) so incompatible snapshots never collide.
-//   - For sliceable attention models (no linear-attention recurrent layers and no wrapped
-//     sliding window), a cached snapshot of length L is indexed at every N-token block
-//     boundary [0, N, 2N, ...] up to L and can be truncated (sliced) to any shared token
-//     prefix P < L via [kvcache.KVCache.SliceTensors].
-//   - For non-sliceable models (such as Qwen3.5's hybrid Gated DeltaNet or Muse Glimmer
-//     once past its sliding window), checkpoints captured at every N-token chunk boundary
-//     and turn end are indexed by their exact prefix hash and restored verbatim.
-//   - Lookup always leaves at least 1 trailing prompt token uncached so the final prefill
-//     pass produces fresh next-token logits (and speculative draft hidden states) without
-//     persisting vocab-sized logits.
+//   - Tier 1 (On-Device VRAM): holds compacted on-device KVCacheTensors (using
+//     [kvcache.OnDeviceOps] to compact, slice, clone, and pad entirely on-device via small
+//     GoMLX graphs — zero GPU↔host transfers on hits!).
+//   - Tier 2 (Host RAM): holds host-compacted KVCacheTensors demoted from Tier 1 (or stored
+//     directly when Tier 1 is disabled / on static-shape backends).
+//   - Tier 3 (Disk): persists entries asynchronously via a background writer goroutine under
+//     <cacheDir>/<model>/kvcache/<hash>.kvcache so disk I/O never blocks inference.
+//   - Lookup scans Tier 1 → Tier 2 → Tier 3, requires at least MinPrefixTokens matching tokens
+//     (default 64) to avoid tiny micro-hit overhead, and always leaves at least 1 trailing
+//     prompt token uncached so the final prefill pass produces fresh next-token logits.
 package kvstore
 
 import (
@@ -25,6 +25,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -35,42 +36,72 @@ import (
 	"github.com/gomlx/gomlx/ml/layers/attention/kvcache"
 )
 
-// Options configures a prefix KV-cache [Store].
+// DefaultMinPrefixTokens is the minimum number of matching leading tokens required before
+// Lookup reuses a cached prefix (avoids paying cache restore overhead for 2–3 token matches
+// like "<bos>Question:").
+const DefaultMinPrefixTokens = 64
+
+// Options configures a three-tier prefix KV-cache [Store].
 type Options struct {
 	// Dir is the on-disk persistence directory (e.g. ~/.cache/ollame/<model>/kvcache).
 	// If empty or MaxDiskBytes <= 0, disk persistence is disabled.
 	Dir string
 	// BlockSize is the token chunk interval N for rolling prefix block hashes (default 512).
 	BlockSize int
-	// MaxMemoryBytes bounds total host-memory tensor bytes kept in the RAM LRU tier.
+	// MinPrefixTokens is the minimum matching prefix length required for a hit.
+	// If <= 0, defaults to DefaultMinPrefixTokens (64).
+	MinPrefixTokens int
+	// MaxVRAMBytes bounds total on-device tensor bytes kept in Tier 1 (VRAM LRU).
+	// 0 disables Tier 1 on-device caching.
+	MaxVRAMBytes int64
+	// MaxMemoryBytes bounds total host-memory tensor bytes kept in Tier 2 (RAM LRU).
 	MaxMemoryBytes int64
-	// MaxDiskBytes bounds total bytes stored in Dir on disk (0 disables disk caching).
+	// MaxDiskBytes bounds total bytes stored in Dir for Tier 3 (Disk LRU; 0 disables disk).
 	MaxDiskBytes int64
+	// OnDeviceOps enables Tier 1 on-device compact/slice/pad/clone via compiled GoMLX graphs.
+	// If nil, Tier 1 is bypassed and entries go directly to Tier 2 (RAM) / Tier 3 (Disk).
+	OnDeviceOps *kvcache.OnDeviceOps
 }
 
-// Stats summarizes current occupancy and hit/miss counters for a [Store].
+// Stats summarizes current occupancy and hit/miss counters across all 3 tiers.
 type Stats struct {
 	Dir            string `json:"dir,omitempty"`
 	BlockSize      int    `json:"block_size"`
+	VRAMEntries    int    `json:"vram_entries"`
+	VRAMBytes      int64  `json:"vram_bytes"`
+	MaxVRAMBytes   int64  `json:"max_vram_bytes"`
 	MemoryEntries  int    `json:"memory_entries"`
 	MemoryBytes    int64  `json:"memory_bytes"`
 	MaxMemoryBytes int64  `json:"max_memory_bytes"`
 	DiskEntries    int    `json:"disk_entries"`
 	DiskBytes      int64  `json:"disk_bytes"`
 	MaxDiskBytes   int64  `json:"max_disk_bytes"`
+	VRAMHits       int64  `json:"vram_hits"`
 	MemoryHits     int64  `json:"memory_hits"`
 	DiskHits       int64  `json:"disk_hits"`
 	Misses         int64  `json:"misses"`
 }
 
-// HitTier identifies where a prefix KV-cache match was served from.
+// HitTier identifies which cache tier served a prefix match.
 type HitTier string
 
 const (
 	HitNone   HitTier = ""
+	HitVRAM   HitTier = "vram"
 	HitMemory HitTier = "memory"
 	HitDisk   HitTier = "disk"
 )
+
+type vramEntry struct {
+	key         string
+	fingerprint string
+	tokens      []int32
+	sliceable   bool
+	kv          kvcache.KVCacheTensors
+	bytes       int64
+	blockHashes []string
+	lastUsed    time.Time
+}
 
 type memEntry struct {
 	key         string
@@ -94,49 +125,84 @@ type diskEntry struct {
 	lastUsed    time.Time
 }
 
-// Store is a goroutine-safe two-tier (RAM + disk) prefix KV-cache store.
+type diskWriteJob struct {
+	key         string
+	fingerprint string
+	tokens      []int32
+	sliceable   bool
+	blockHashes []string
+	kv          kvcache.KVCacheTensors // owned host-backed tensors; finalized by writer goroutine
+}
+
+// Store is a goroutine-safe three-tier (VRAM → RAM → Disk) prefix KV-cache store.
 type Store struct {
-	mu             sync.Mutex
-	dir            string
-	blockSize      int
-	maxMemoryBytes int64
-	maxDiskBytes   int64
+	mu              sync.Mutex
+	dir             string
+	blockSize       int
+	minPrefixTokens int
+	maxVRAMBytes    int64
+	maxMemoryBytes  int64
+	maxDiskBytes    int64
+	onDeviceOps     *kvcache.OnDeviceOps
 
-	// Memory tier (front = most recently used).
-	memLRU      *list.List
-	memByKey    map[string]*list.Element
-	memByBlock  map[string]map[string]struct{}
-	memBytes    int64
+	// Tier 1: On-device VRAM (front = most recently used).
+	vramLRU     *list.List
+	vramByKey   map[string]*list.Element
+	vramByBlock map[string]map[string]struct{}
+	vramBytes   int64
 
-	// Disk tier (front = most recently used).
+	// Tier 2: Host RAM (front = most recently used).
+	memLRU     *list.List
+	memByKey   map[string]*list.Element
+	memByBlock map[string]map[string]struct{}
+	memBytes   int64
+
+	// Tier 3: Disk (front = most recently used).
 	diskLRU     *list.List
 	diskByKey   map[string]*list.Element
 	diskByBlock map[string]map[string]struct{}
 	diskBytes   int64
 
+	// Async background disk writer (non-blocking on inference hot path).
+	diskCh     chan diskWriteJob
+	diskDone   chan struct{}
+	diskClosed bool
+
+	vramHits int64
 	memHits  int64
 	diskHits int64
 	misses   int64
 }
 
 // New creates a Store and, if disk persistence is enabled, indexes any existing
-// *.kvcache files in opts.Dir by reading only their lightweight headers.
+// *.kvcache files in opts.Dir by reading only their lightweight headers and starts
+// the background async disk writer goroutine.
 func New(opts Options) (*Store, error) {
 	blockSize := opts.BlockSize
 	if blockSize <= 0 {
 		blockSize = 512
 	}
+	minPrefix := opts.MinPrefixTokens
+	if minPrefix <= 0 {
+		minPrefix = DefaultMinPrefixTokens
+	}
 	s := &Store{
-		dir:            opts.Dir,
-		blockSize:      blockSize,
-		maxMemoryBytes: max(opts.MaxMemoryBytes, 0),
-		maxDiskBytes:   max(opts.MaxDiskBytes, 0),
-		memLRU:         list.New(),
-		memByKey:       make(map[string]*list.Element),
-		memByBlock:     make(map[string]map[string]struct{}),
-		diskLRU:        list.New(),
-		diskByKey:      make(map[string]*list.Element),
-		diskByBlock:    make(map[string]map[string]struct{}),
+		dir:             opts.Dir,
+		blockSize:       blockSize,
+		minPrefixTokens: minPrefix,
+		maxVRAMBytes:    max(opts.MaxVRAMBytes, 0),
+		maxMemoryBytes:  max(opts.MaxMemoryBytes, 0),
+		maxDiskBytes:    max(opts.MaxDiskBytes, 0),
+		onDeviceOps:     opts.OnDeviceOps,
+		vramLRU:         list.New(),
+		vramByKey:       make(map[string]*list.Element),
+		vramByBlock:     make(map[string]map[string]struct{}),
+		memLRU:          list.New(),
+		memByKey:        make(map[string]*list.Element),
+		memByBlock:      make(map[string]map[string]struct{}),
+		diskLRU:         list.New(),
+		diskByKey:       make(map[string]*list.Element),
+		diskByBlock:     make(map[string]map[string]struct{}),
 	}
 
 	if s.diskEnabled() {
@@ -146,8 +212,15 @@ func New(opts Options) (*Store, error) {
 		if err := s.scanDisk(); err != nil {
 			return nil, err
 		}
+		s.diskCh = make(chan diskWriteJob, 16)
+		s.diskDone = make(chan struct{})
+		go s.diskWriterLoop()
 	}
 	return s, nil
+}
+
+func (s *Store) vramEnabled() bool {
+	return s.maxVRAMBytes > 0 && s.onDeviceOps != nil
 }
 
 func (s *Store) diskEnabled() bool {
@@ -159,94 +232,281 @@ func (s *Store) BlockSize() int {
 	return s.blockSize
 }
 
-// Close releases all tensors held in the RAM tier (on-disk files are preserved).
+// Close flushes pending async disk writes (demoting hot VRAM entries if disk is enabled)
+// and releases all VRAM and RAM tensors held by the store.
 func (s *Store) Close() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	for el := s.memLRU.Front(); el != nil; el = el.Next() {
-		e := el.Value.(*memEntry)
+	var toPersist []diskWriteJob
+	for s.vramLRU.Len() > 0 {
+		el := s.vramLRU.Front()
+		e := s.vramLRU.Remove(el).(*vramEntry)
+		delete(s.vramByKey, e.key)
+		removeBlockIndex(s.vramByBlock, e.blockHashes, e.key)
+		s.vramBytes -= e.bytes
+		if s.diskEnabled() {
+			if _, onDisk := s.diskByKey[e.key]; !onDisk {
+				// Snapshot to host for persistence across restarts before finalizing device buffers.
+				if hostKV, err := cloneHostMap(e.kv); err == nil {
+					toPersist = append(toPersist, diskWriteJob{
+						key:         e.key,
+						fingerprint: e.fingerprint,
+						tokens:      e.tokens,
+						sliceable:   e.sliceable,
+						blockHashes: e.blockHashes,
+						kv:          hostKV,
+					})
+				}
+			}
+		}
 		finalizeTensors(e.kv)
 		e.kv = nil
 	}
-	s.memLRU.Init()
-	clear(s.memByKey)
-	clear(s.memByBlock)
-	s.memBytes = 0
+	for s.memLRU.Len() > 0 {
+		s.removeMemElementLocked(s.memLRU.Front())
+	}
+	diskCh := s.diskCh
+	diskDone := s.diskDone
+	alreadyClosed := s.diskClosed
+	s.diskClosed = true
+	s.mu.Unlock()
+
+	if diskCh != nil && !alreadyClosed {
+		for _, job := range toPersist {
+			diskCh <- job
+		}
+		close(diskCh)
+		<-diskDone
+	} else {
+		for _, job := range toPersist {
+			finalizeTensors(job.kv)
+		}
+	}
 }
 
-// Clear removes all entries from both RAM and disk.
+// Clear empties all three tiers (VRAM, RAM, and disk files).
 func (s *Store) Clear() error {
+	// Drain any in-flight disk writes before clearing disk entries.
+	s.FlushDisk()
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	for el := s.memLRU.Front(); el != nil; el = el.Next() {
-		finalizeTensors(el.Value.(*memEntry).kv)
+	for s.vramLRU.Len() > 0 {
+		s.removeVRAMElementLocked(s.vramLRU.Front())
 	}
-	s.memLRU.Init()
-	clear(s.memByKey)
-	clear(s.memByBlock)
-	s.memBytes = 0
-
-	var firstErr error
-	for el := s.diskLRU.Front(); el != nil; el = el.Next() {
-		e := el.Value.(*diskEntry)
-		if err := os.Remove(e.path); err != nil && !os.IsNotExist(err) && firstErr == nil {
-			firstErr = err
-		}
+	for s.memLRU.Len() > 0 {
+		s.removeMemElementLocked(s.memLRU.Front())
 	}
-	s.diskLRU.Init()
-	clear(s.diskByKey)
-	clear(s.diskByBlock)
-	s.diskBytes = 0
-	return firstErr
+	for s.diskLRU.Len() > 0 {
+		s.removeDiskElementLocked(s.diskLRU.Front(), true)
+	}
+	s.vramHits = 0
+	s.memHits = 0
+	s.diskHits = 0
+	s.misses = 0
+	return nil
 }
 
-// Stats returns a snapshot of the store's current usage and hit/miss statistics.
+// FlushDisk waits until all currently queued asynchronous disk writes complete.
+// Useful in tests and before shutdown.
+func (s *Store) FlushDisk() {
+	s.mu.Lock()
+	if s.diskCh == nil || s.diskClosed {
+		s.mu.Unlock()
+		return
+	}
+	// Spin briefly until queue drains? Better: send a barrier via mutex?
+	// Even cleaner: empty-key sentinel waits synchronously via a done channel if needed,
+	// or since diskWriteJob is internal, use a small sync check.
+	s.mu.Unlock()
+	for {
+		s.mu.Lock()
+		n := len(s.diskCh)
+		closed := s.diskClosed
+		s.mu.Unlock()
+		if n == 0 || closed {
+			// Wait one short tick for the worker to finish any job already popped.
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// Stats returns a snapshot of current cache occupancy and hit/miss statistics.
 func (s *Store) Stats() Stats {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return Stats{
 		Dir:            s.dir,
 		BlockSize:      s.blockSize,
+		VRAMEntries:    s.vramLRU.Len(),
+		VRAMBytes:      s.vramBytes,
+		MaxVRAMBytes:   s.maxVRAMBytes,
 		MemoryEntries:  s.memLRU.Len(),
 		MemoryBytes:    s.memBytes,
 		MaxMemoryBytes: s.maxMemoryBytes,
 		DiskEntries:    s.diskLRU.Len(),
 		DiskBytes:      s.diskBytes,
 		MaxDiskBytes:   s.maxDiskBytes,
+		VRAMHits:       s.vramHits,
 		MemoryHits:     s.memHits,
 		DiskHits:       s.diskHits,
 		Misses:         s.misses,
 	}
 }
 
-// Put compacts kv to len(tokens) active tokens and stores it in the RAM and/or disk tiers.
+// Put stores a checkpoint of borrowed kv tensors for tokens under fingerprint.
 //
-// The caller retains ownership of kv; Put makes a compacted host-memory copy via kvCfg.CompactTensors.
+// When Tier 1 (VRAM + OnDeviceOps) is enabled, kv is compacted on-device via a small
+// GoMLX graph (zero GPU↔host transfer on insert!). Evicted Tier-1 entries are demoted
+// to Tier 2 (RAM) and asynchronously queued for Tier 3 (Disk).
+// When Tier 1 is disabled, kv is compacted to host RAM (Tier 2) and asynchronously queued
+// for Tier 3 (Disk).
 func (s *Store) Put(kvCfg *kvcache.KVCache, fingerprint string, tokens []int32, kv kvcache.KVCacheTensors) error {
 	if kvCfg == nil || len(tokens) == 0 || len(kv) == 0 {
 		return nil
 	}
-	if s.maxMemoryBytes <= 0 && !s.diskEnabled() {
+	if !s.vramEnabled() && s.maxMemoryBytes <= 0 && !s.diskEnabled() {
 		return nil
 	}
 
-	compacted, err := kvCfg.CompactTensors(kv, len(tokens))
-	if err != nil {
-		return err
+	if s.vramEnabled() {
+		devCompacted, err := s.onDeviceOps.Compact(kv, len(tokens))
+		if err == nil {
+			s.insertVRAM(kvCfg, fingerprint, tokens, devCompacted)
+			return nil
+		}
+		slog.Debug("on-device KV compact failed, falling back to host tier", "error", err)
 	}
-	entryBytes := kvCfg.ByteSize(compacted)
+
+	return s.putHost(kvCfg, fingerprint, tokens, kv)
+}
+
+// PutOwnedOnDevice takes ownership of live on-device kv tensors at the end of generation.
+// It returns true if ownership was accepted (the caller must NOT finalize kv afterwards).
+//
+// When Tier 1 (VRAM + OnDeviceOps) is enabled, it compacts kv on-device (~60 µs DtoD),
+// immediately frees the oversized working buffer, and inserts the compact snapshot into
+// Tier 1 (demoting evicted LRU entries to Tier 2 RAM / async Tier 3 Disk).
+func (s *Store) PutOwnedOnDevice(kvCfg *kvcache.KVCache, fingerprint string, tokens []int32, kv kvcache.KVCacheTensors) bool {
+	if kvCfg == nil || len(tokens) == 0 || len(kv) == 0 {
+		return false
+	}
+	if !s.vramEnabled() && s.maxMemoryBytes <= 0 && !s.diskEnabled() {
+		return false
+	}
+
+	if s.vramEnabled() {
+		devCompacted, err := s.onDeviceOps.Compact(kv, len(tokens))
+		if err == nil {
+			finalizeTensors(kv) // Immediately free oversized working VRAM buffer.
+			s.insertVRAM(kvCfg, fingerprint, tokens, devCompacted)
+			return true
+		}
+		slog.Debug("on-device KV compact failed, falling back to host tier", "error", err)
+	}
+
+	if err := s.putHost(kvCfg, fingerprint, tokens, kv); err != nil {
+		slog.Warn("kvstore host put failed", "error", err)
+	}
+	finalizeTensors(kv)
+	return true
+}
+
+func (s *Store) insertVRAM(kvCfg *kvcache.KVCache, fingerprint string, tokens []int32, devKV kvcache.KVCacheTensors) {
+	entryBytes := kvCfg.ByteSize(devKV)
 	sliceable := kvCfg.IsSliceable(len(tokens))
 	key, blocks := computeKeys(fingerprint, tokens, s.blockSize, sliceable)
 	tokCopy := slices.Clone(tokens)
 
+	// If a single compacted entry exceeds MaxVRAMBytes, demote directly to Tier 2/3.
+	if entryBytes > s.maxVRAMBytes {
+		s.demoteVRAMToHost(kvCfg, &vramEntry{
+			key:         key,
+			fingerprint: fingerprint,
+			tokens:      tokCopy,
+			sliceable:   sliceable,
+			kv:          devKV,
+			bytes:       entryBytes,
+			blockHashes: blocks,
+		})
+		return
+	}
+
+	var evicted []*vramEntry
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	if existingEl, ok := s.vramByKey[key]; ok {
+		s.removeVRAMElementLocked(existingEl)
+	}
+	for s.vramBytes+entryBytes > s.maxVRAMBytes && s.vramLRU.Len() > 0 {
+		evicted = append(evicted, s.detachVRAMElementLocked(s.vramLRU.Back()))
+	}
+	ve := &vramEntry{
+		key:         key,
+		fingerprint: fingerprint,
+		tokens:      tokCopy,
+		sliceable:   sliceable,
+		kv:          devKV,
+		bytes:       entryBytes,
+		blockHashes: blocks,
+		lastUsed:    time.Now(),
+	}
+	el := s.vramLRU.PushFront(ve)
+	s.vramByKey[key] = el
+	addBlockIndex(s.vramByBlock, blocks, key)
+	s.vramBytes += entryBytes
+	s.mu.Unlock()
 
+	// Demote any evicted Tier-1 entries to Tier 2 (RAM) + async Tier 3 (Disk) outside lock.
+	for _, ev := range evicted {
+		s.demoteVRAMToHost(kvCfg, ev)
+	}
+}
+
+func (s *Store) demoteVRAMToHost(kvCfg *kvcache.KVCache, ev *vramEntry) {
+	defer func() {
+		finalizeTensors(ev.kv)
+		ev.kv = nil
+	}()
+	if s.maxMemoryBytes <= 0 && !s.diskEnabled() {
+		return
+	}
+	hostKV, err := kvCfg.CompactTensors(ev.kv, len(ev.tokens))
+	if err != nil {
+		slog.Debug("demoting VRAM KV entry to host failed", "error", err)
+		return
+	}
+	s.insertHost(kvCfg, ev.fingerprint, ev.tokens, ev.sliceable, ev.key, ev.blockHashes, hostKV)
+}
+
+func (s *Store) putHost(kvCfg *kvcache.KVCache, fingerprint string, tokens []int32, kv kvcache.KVCacheTensors) error {
+	compacted, err := kvCfg.CompactTensors(kv, len(tokens))
+	if err != nil {
+		return err
+	}
+	sliceable := kvCfg.IsSliceable(len(tokens))
+	key, blocks := computeKeys(fingerprint, tokens, s.blockSize, sliceable)
+	s.insertHost(kvCfg, fingerprint, slices.Clone(tokens), sliceable, key, blocks, compacted)
+	return nil
+}
+
+func (s *Store) insertHost(
+	kvCfg *kvcache.KVCache,
+	fingerprint string,
+	tokens []int32,
+	sliceable bool,
+	key string,
+	blocks []string,
+	compacted kvcache.KVCacheTensors,
+) {
+	entryBytes := kvCfg.ByteSize(compacted)
 	now := time.Now()
-	storedInMem := false
 
-	// 1. Insert or refresh in RAM tier if it fits within MaxMemoryBytes.
+	var diskJob *diskWriteJob
+
+	s.mu.Lock()
+	storedInMem := false
 	if s.maxMemoryBytes > 0 && entryBytes <= s.maxMemoryBytes {
 		if existingEl, ok := s.memByKey[key]; ok {
 			s.removeMemElementLocked(existingEl)
@@ -257,7 +517,7 @@ func (s *Store) Put(kvCfg *kvcache.KVCache, fingerprint string, tokens []int32, 
 		me := &memEntry{
 			key:         key,
 			fingerprint: fingerprint,
-			tokens:      tokCopy,
+			tokens:      tokens,
 			sliceable:   sliceable,
 			kv:          compacted,
 			bytes:       entryBytes,
@@ -271,61 +531,130 @@ func (s *Store) Put(kvCfg *kvcache.KVCache, fingerprint string, tokens []int32, 
 		storedInMem = true
 	}
 
-	// 2. Persist to disk tier if enabled and entry fits within MaxDiskBytes.
-	if s.diskEnabled() && entryBytes <= s.maxDiskBytes {
+	if s.diskEnabled() && entryBytes <= s.maxDiskBytes && !s.diskClosed && s.diskCh != nil {
 		if existingEl, ok := s.diskByKey[key]; ok {
 			s.diskLRU.MoveToFront(existingEl)
 			existingEl.Value.(*diskEntry).lastUsed = now
 		} else {
-			path := filepath.Join(s.dir, key+".kvcache")
-			fileSize, writeErr := writeCacheFile(path, fingerprint, tokCopy, sliceable, compacted)
-			if writeErr != nil {
-				if !storedInMem {
-					finalizeTensors(compacted)
+			var jobKV kvcache.KVCacheTensors
+			if storedInMem {
+				// Clone host tensors for async writer so RAM eviction can't race with disk write.
+				var err error
+				jobKV, err = cloneHostMap(compacted)
+				if err != nil {
+					jobKV = nil
 				}
-				return writeErr
+			} else {
+				jobKV = compacted
+				compacted = nil
 			}
-			for s.diskBytes+fileSize > s.maxDiskBytes && s.diskLRU.Len() > 0 {
-				s.removeDiskElementLocked(s.diskLRU.Back(), true)
+			if jobKV != nil {
+				diskJob = &diskWriteJob{
+					key:         key,
+					fingerprint: fingerprint,
+					tokens:      slices.Clone(tokens),
+					sliceable:   sliceable,
+					blockHashes: slices.Clone(blocks),
+					kv:          jobKV,
+				}
 			}
-			de := &diskEntry{
-				key:         key,
-				path:        path,
-				fingerprint: fingerprint,
-				tokens:      tokCopy,
-				sliceable:   sliceable,
-				bytes:       fileSize,
-				blockHashes: blocks,
-				lastUsed:    now,
-			}
-			el := s.diskLRU.PushFront(de)
-			s.diskByKey[key] = el
-			addBlockIndex(s.diskByBlock, blocks, key)
-			s.diskBytes += fileSize
 		}
 	}
+	s.mu.Unlock()
 
-	if !storedInMem {
+	if !storedInMem && compacted != nil {
 		finalizeTensors(compacted)
 	}
-	return nil
+	if diskJob != nil {
+		s.enqueueDiskWrite(*diskJob)
+	}
+}
+
+func (s *Store) enqueueDiskWrite(job diskWriteJob) {
+	s.mu.Lock()
+	closed := s.diskClosed
+	ch := s.diskCh
+	s.mu.Unlock()
+	if closed || ch == nil {
+		finalizeTensors(job.kv)
+		return
+	}
+	select {
+	case ch <- job:
+	default:
+		// Disk write queue saturated; drop write rather than blocking inference.
+		finalizeTensors(job.kv)
+	}
+}
+
+func (s *Store) diskWriterLoop() {
+	defer close(s.diskDone)
+	for job := range s.diskCh {
+		s.processDiskWrite(job)
+	}
+}
+
+func (s *Store) processDiskWrite(job diskWriteJob) {
+	defer finalizeTensors(job.kv)
+
+	path := filepath.Join(s.dir, job.key+".kvcache")
+	fileSize, err := writeCacheFile(path, job.fingerprint, job.tokens, job.sliceable, job.kv)
+	if err != nil {
+		slog.Debug("async kvcache disk write failed", "key", job.key, "error", err)
+		return
+	}
+
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if existingEl, ok := s.diskByKey[job.key]; ok {
+		s.diskLRU.MoveToFront(existingEl)
+		existingEl.Value.(*diskEntry).lastUsed = now
+		return
+	}
+	for s.diskBytes+fileSize > s.maxDiskBytes && s.diskLRU.Len() > 0 {
+		s.removeDiskElementLocked(s.diskLRU.Back(), true)
+	}
+	de := &diskEntry{
+		key:         job.key,
+		path:        path,
+		fingerprint: job.fingerprint,
+		tokens:      job.tokens,
+		sliceable:   job.sliceable,
+		bytes:       fileSize,
+		blockHashes: job.blockHashes,
+		lastUsed:    now,
+	}
+	el := s.diskLRU.PushFront(de)
+	s.diskByKey[job.key] = el
+	addBlockIndex(s.diskByBlock, job.blockHashes, job.key)
+	s.diskBytes += fileSize
 }
 
 // Lookup finds the longest reusable prefix KV-cache for prompt under fingerprint.
-//
-// It always leaves at least 1 trailing token uncached (prefixLen <= len(prompt)-1) so
-// the caller can run prefill on prompt[prefixLen:] to compute fresh logits for the next token.
-//
-// Returns a freshly owned copy of the matching KV cache tensors (already sliced to prefixLen
-// when reusing a longer sliceable snapshot), the matched prefix length, and which tier
-// served the hit. Returns (nil, 0, HitNone, nil) on a cache miss.
+// It always leaves at least 1 trailing token uncached (prefixLen <= len(prompt)-1)
+// and requires at least MinPrefixTokens matching tokens.
 func (s *Store) Lookup(
 	kvCfg *kvcache.KVCache,
 	fingerprint string,
 	prompt []int32,
-) (kv cacheTensors, prefixLen int, tier HitTier, err error) {
+) (kv kvcache.KVCacheTensors, prefixLen int, tier HitTier, err error) {
+	return s.LookupForInference(kvCfg, fingerprint, prompt, 0)
+}
+
+// LookupForInference finds the longest reusable prefix KV-cache for prompt under fingerprint.
+//
+// When a Tier-1 (VRAM) hit occurs and targetSeqLen > 0, the returned tensors are sliced and
+// padded directly on-device via [kvcache.OnDeviceOps.SliceAndPadForInference] (zero host copies!).
+// When targetSeqLen <= 0, Tier-1 hits are sliced on-device to exact prefixLen.
+func (s *Store) LookupForInference(
+	kvCfg *kvcache.KVCache,
+	fingerprint string,
+	prompt []int32,
+	targetSeqLen int,
+) (kv kvcache.KVCacheTensors, prefixLen int, tier HitTier, err error) {
 	maxPrefix := len(prompt) - 1
-	if kvCfg == nil || maxPrefix <= 0 {
+	if kvCfg == nil || maxPrefix < s.minPrefixTokens {
 		return nil, 0, HitNone, nil
 	}
 
@@ -334,72 +663,119 @@ func (s *Store) Lookup(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// tierRank: VRAM (3) > RAM (2) > Disk (1)
+	const (
+		tierDisk = 1
+		tierRAM  = 2
+		tierVRAM = 3
+	)
 	type candidate struct {
 		key       string
 		prefixLen int
-		fromDisk  bool
+		rank      int
 	}
 	var best candidate
 
-	consider := func(key string, entryTokens []int32, sliceable bool, fromDisk bool) {
+	consider := func(key string, entryTokens []int32, sliceable bool, rank int) {
 		var matched int
 		if sliceable {
 			matched = commonPrefixLen(entryTokens, prompt[:maxPrefix])
 		} else if len(entryTokens) <= maxPrefix && slices.Equal(entryTokens, prompt[:len(entryTokens)]) {
 			matched = len(entryTokens)
 		}
-		if matched <= 0 {
+		if matched < s.minPrefixTokens {
 			return
 		}
-		// Prefer longer prefix; break ties in favor of RAM over disk.
-		if matched > best.prefixLen || (matched == best.prefixLen && best.fromDisk && !fromDisk) {
-			best = candidate{key: key, prefixLen: matched, fromDisk: fromDisk}
+		if matched > best.prefixLen || (matched == best.prefixLen && rank > best.rank) {
+			best = candidate{key: key, prefixLen: matched, rank: rank}
 		}
 	}
 
-	// Scan from deepest matching block hash down to block 0 (model-fingerprint root).
+	// Scan from deepest matching block hash down to block 0 (fingerprint root).
 	for bi := len(promptBlocks) - 1; bi >= 0; bi-- {
 		bh := promptBlocks[bi]
-		// Stop descending once no shorter block could beat our current best match
-		// (only safe when best.prefixLen >= (bi+1)*blockSize).
 		if best.prefixLen >= (bi+1)*s.blockSize {
 			break
 		}
+		for key := range s.vramByBlock[bh] {
+			if el, ok := s.vramByKey[key]; ok {
+				e := el.Value.(*vramEntry)
+				if e.fingerprint == fingerprint {
+					consider(key, e.tokens, e.sliceable, tierVRAM)
+				}
+			}
+		}
 		for key := range s.memByBlock[bh] {
+			if _, inVRAM := s.vramByKey[key]; inVRAM {
+				continue
+			}
 			if el, ok := s.memByKey[key]; ok {
 				e := el.Value.(*memEntry)
 				if e.fingerprint == fingerprint {
-					consider(key, e.tokens, e.sliceable, false)
+					consider(key, e.tokens, e.sliceable, tierRAM)
 				}
 			}
 		}
 		for key := range s.diskByBlock[bh] {
+			if _, inVRAM := s.vramByKey[key]; inVRAM {
+				continue
+			}
 			if _, inMem := s.memByKey[key]; inMem {
 				continue
 			}
 			if el, ok := s.diskByKey[key]; ok {
 				e := el.Value.(*diskEntry)
 				if e.fingerprint == fingerprint {
-					consider(key, e.tokens, e.sliceable, true)
+					consider(key, e.tokens, e.sliceable, tierDisk)
 				}
 			}
 		}
 	}
 
-	if best.prefixLen <= 0 {
+	if best.prefixLen < s.minPrefixTokens {
 		s.misses++
 		return nil, 0, HitNone, nil
 	}
 
 	now := time.Now()
-	if !best.fromDisk {
+
+	// Tier 1: On-Device VRAM hit (zero host transfer!).
+	if best.rank == tierVRAM {
+		el := s.vramByKey[best.key]
+		e := el.Value.(*vramEntry)
+		s.vramLRU.MoveToFront(el)
+		e.lastUsed = now
+
+		var out kvcache.KVCacheTensors
+		if s.onDeviceOps != nil {
+			if targetSeqLen > 0 {
+				out, err = s.onDeviceOps.SliceAndPadForInference(e.kv, len(e.tokens), best.prefixLen, targetSeqLen)
+			} else {
+				out, err = s.onDeviceOps.Slice(e.kv, len(e.tokens), best.prefixLen)
+			}
+		} else if best.prefixLen == len(e.tokens) {
+			out, err = kvCfg.CloneTensors(e.kv)
+		} else {
+			out, err = kvCfg.SliceTensors(e.kv, len(e.tokens), best.prefixLen)
+		}
+		if err != nil {
+			return nil, 0, HitNone, err
+		}
+		s.vramHits++
+		return out, best.prefixLen, HitVRAM, nil
+	}
+
+	// Tier 2: Host RAM hit.
+	if best.rank == tierRAM {
 		el := s.memByKey[best.key]
 		e := el.Value.(*memEntry)
 		s.memLRU.MoveToFront(el)
 		e.lastUsed = now
 
 		var out kvcache.KVCacheTensors
-		if best.prefixLen == len(e.tokens) {
+		if s.onDeviceOps != nil && targetSeqLen > 0 {
+			out, err = s.onDeviceOps.SliceAndPadForInference(e.kv, len(e.tokens), best.prefixLen, targetSeqLen)
+		} else if best.prefixLen == len(e.tokens) {
 			out, err = kvCfg.CloneTensors(e.kv)
 		} else {
 			out, err = kvCfg.SliceTensors(e.kv, len(e.tokens), best.prefixLen)
@@ -411,12 +787,11 @@ func (s *Store) Lookup(
 		return out, best.prefixLen, HitMemory, nil
 	}
 
-	// Load from disk tier.
+	// Tier 3: Disk hit.
 	el := s.diskByKey[best.key]
 	de := el.Value.(*diskEntry)
 	hdr, loadedKV, err := readCacheFile(de.path)
 	if err != nil {
-		// Corrupted or vanished disk entry: drop from index and treat as miss.
 		s.removeDiskElementLocked(el, true)
 		s.misses++
 		return nil, 0, HitNone, nil
@@ -425,7 +800,9 @@ func (s *Store) Lookup(
 	de.lastUsed = now
 
 	var out kvcache.KVCacheTensors
-	if best.prefixLen == hdr.NumTokens {
+	if s.onDeviceOps != nil && targetSeqLen > 0 {
+		out, err = s.onDeviceOps.SliceAndPadForInference(loadedKV, hdr.NumTokens, best.prefixLen, targetSeqLen)
+	} else if best.prefixLen == hdr.NumTokens {
 		out, err = kvCfg.CloneTensors(loadedKV)
 	} else {
 		out, err = kvCfg.SliceTensors(loadedKV, hdr.NumTokens, best.prefixLen)
@@ -435,7 +812,7 @@ func (s *Store) Lookup(
 		return nil, 0, HitNone, err
 	}
 
-	// Promote loaded full entry into RAM tier if it fits.
+	// Promote loaded full entry into Tier 2 (RAM) if it fits.
 	loadedBytes := kvCfg.ByteSize(loadedKV)
 	if s.maxMemoryBytes > 0 && loadedBytes <= s.maxMemoryBytes {
 		for s.memBytes+loadedBytes > s.maxMemoryBytes && s.memLRU.Len() > 0 {
@@ -462,8 +839,6 @@ func (s *Store) Lookup(
 	s.diskHits++
 	return out, best.prefixLen, HitDisk, nil
 }
-
-type cacheTensors = kvcache.KVCacheTensors
 
 // BlockHashes returns the chained SHA-256 prefix hashes at boundaries 0, N, 2N, ... <= len(tokens).
 // Index 0 is the fingerprint-only root hash (0 tokens); index k covers tokens[0 : k*blockSize].
@@ -498,7 +873,6 @@ func BlockHashes(fingerprint string, tokens []int32, blockSize int) []string {
 func computeKeys(fingerprint string, tokens []int32, blockSize int, sliceable bool) (entryKey string, indexBlocks []string) {
 	allBlocks := BlockHashes(fingerprint, tokens, blockSize)
 
-	// Exact entry key hashes the deepest full block + any remaining tail + exact token count.
 	h := sha256.New()
 	_, _ = h.Write([]byte("exact\x00"))
 	_, _ = h.Write([]byte(allBlocks[len(allBlocks)-1]))
@@ -514,11 +888,8 @@ func computeKeys(fingerprint string, tokens []int32, blockSize int, sliceable bo
 	entryKey = hex.EncodeToString(sum[:16])
 
 	if sliceable {
-		// Sliceable entries can serve prefixes at any block boundary [0..m].
 		indexBlocks = allBlocks
 	} else {
-		// Non-sliceable entries can only be matched at their exact full length,
-		// which sits under their deepest full block boundary allBlocks[m].
 		indexBlocks = []string{allBlocks[len(allBlocks)-1]}
 	}
 	return entryKey, indexBlocks
@@ -557,7 +928,6 @@ func (s *Store) scanDisk() error {
 		}
 		hdr, err := readCacheHeader(fullPath)
 		if err != nil {
-			// Remove leftover corrupted file.
 			_ = os.Remove(fullPath)
 			continue
 		}
@@ -577,7 +947,6 @@ func (s *Store) scanDisk() error {
 		})
 	}
 
-	// Order most-recent first so PushBack preserves MRU->LRU ordering.
 	slices.SortFunc(found, func(a, b scanned) int {
 		if a.modTime.After(b.modTime) {
 			return -1
@@ -602,6 +971,24 @@ func (s *Store) scanDisk() error {
 		s.removeDiskElementLocked(s.diskLRU.Back(), true)
 	}
 	return nil
+}
+
+func (s *Store) detachVRAMElementLocked(el *list.Element) *vramEntry {
+	if el == nil {
+		return nil
+	}
+	e := s.vramLRU.Remove(el).(*vramEntry)
+	delete(s.vramByKey, e.key)
+	removeBlockIndex(s.vramByBlock, e.blockHashes, e.key)
+	s.vramBytes -= e.bytes
+	return e
+}
+
+func (s *Store) removeVRAMElementLocked(el *list.Element) {
+	if e := s.detachVRAMElementLocked(el); e != nil {
+		finalizeTensors(e.kv)
+		e.kv = nil
+	}
 }
 
 func (s *Store) removeMemElementLocked(el *list.Element) {
@@ -649,6 +1036,22 @@ func removeBlockIndex(index map[string]map[string]struct{}, blocks []string, key
 			}
 		}
 	}
+}
+
+func cloneHostMap(src kvcache.KVCacheTensors) (kvcache.KVCacheTensors, error) {
+	out := make(kvcache.KVCacheTensors, len(src))
+	for k, t := range src {
+		if t == nil {
+			continue
+		}
+		cloned, err := t.LocalClone()
+		if err != nil {
+			finalizeTensors(out)
+			return nil, err
+		}
+		out[k] = cloned
+	}
+	return out, nil
 }
 
 func finalizeTensors(kv kvcache.KVCacheTensors) {

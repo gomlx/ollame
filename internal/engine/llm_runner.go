@@ -51,6 +51,7 @@ type LLMRunner struct {
 	hfModel     *transformer.Model
 	tokenizer   tokenizers.Tokenizer
 	kvCfg       *kvcache.KVCache
+	kvOnDevice  *kvcache.OnDeviceOps
 	gen         *generate.Generator
 	drafter     *dflash.Drafter
 	embedExec   *model.Exec
@@ -267,7 +268,7 @@ func loadLLMRunner(
 		gen.WithStopTokens(stopTokenIDs...)
 	}
 
-	// Set up per-model two-tier prefix KV-cache store.
+	// Set up per-model three-tier prefix KV-cache store (VRAM → RAM → Disk).
 	kvDir := paths.ModelKVCacheDir(repoSpec)
 	if serverCfg.KVCacheDir != "" {
 		kvDir = filepath.Join(serverCfg.KVCacheDir, config.SanitizeModelName(repoSpec), "kvcache")
@@ -275,6 +276,10 @@ func loadLLMRunner(
 	blockSize := serverCfg.KVCacheBlockSize
 	if modelCfg.KVCacheBlockSize > 0 {
 		blockSize = modelCfg.KVCacheBlockSize
+	}
+	maxVRAM := serverCfg.KVCacheMaxVRAM
+	if modelCfg.KVCacheMaxVRAM != nil {
+		maxVRAM = *modelCfg.KVCacheMaxVRAM
 	}
 	maxMem := serverCfg.KVCacheMaxMemory
 	if modelCfg.KVCacheMaxMemory != nil {
@@ -284,13 +289,19 @@ func loadLLMRunner(
 	if modelCfg.KVCacheMaxDisk != nil {
 		maxDisk = *modelCfg.KVCacheMaxDisk
 	}
+	kvOnDevice := kvcache.NewOnDeviceOps(backend, kvCfg)
 	kvs, err := kvstore.New(kvstore.Options{
 		Dir:            kvDir,
 		BlockSize:      blockSize,
+		MaxVRAMBytes:   maxVRAM,
 		MaxMemoryBytes: maxMem,
 		MaxDiskBytes:   maxDisk,
+		OnDeviceOps:    kvOnDevice,
 	})
 	if err != nil {
+		if kvOnDevice != nil {
+			kvOnDevice.Finalize()
+		}
 		gen.Finalize()
 		if drafter != nil {
 			drafter.Finalize()
@@ -328,6 +339,7 @@ func loadLLMRunner(
 		hfModel:       hfModel,
 		tokenizer:     tok,
 		kvCfg:         kvCfg,
+		kvOnDevice:    kvOnDevice,
 		gen:           gen,
 		drafter:       drafter,
 		kvStore:       kvs,
@@ -434,6 +446,10 @@ func (r *LLMRunner) Close() {
 		r.kvStore.Close()
 		r.kvStore = nil
 	}
+	if r.kvOnDevice != nil {
+		r.kvOnDevice.Finalize()
+		r.kvOnDevice = nil
+	}
 	if r.store != nil {
 		r.store.Finalize()
 		r.store = nil
@@ -503,15 +519,19 @@ func (r *LLMRunner) runPrompt(
 		maxNew = *rtOpts.NumPredict
 	}
 
-	// Look up reusable prefix in two-tier KV-cache.
+	// Look up reusable prefix in three-tier KV-cache (VRAM → RAM → Disk).
 	var (
 		initKV    kvcache.KVCacheTensors
 		initPos   int
 		hitTier   kvstore.HitTier
 		lookupErr error
 	)
+	targetSeqLen := effectiveCtx
+	if targetSeqLen > 4096 {
+		targetSeqLen = len(promptIDs) + 16
+	}
 	if r.kvStore != nil {
-		initKV, initPos, hitTier, lookupErr = r.kvStore.Lookup(r.kvCfg, r.kvFingerprint, promptIDs)
+		initKV, initPos, hitTier, lookupErr = r.kvStore.LookupForInference(r.kvCfg, r.kvFingerprint, promptIDs, targetSeqLen)
 		if lookupErr != nil {
 			slog.Warn("kvstore lookup error, falling back to full prefill", "error", lookupErr)
 			initKV = nil
@@ -531,12 +551,21 @@ func (r *LLMRunner) runPrompt(
 	decodeOpts.InitialKVCache = initKV
 	decodeOpts.InitialPosition = initPos
 	if r.kvStore != nil {
-		decodeOpts.PrefillChunkSize = r.kvStore.BlockSize()
-		decodeOpts.OnKVCacheCheckpoint = func(committedTokens []int32, kv kvcache.KVCacheTensors) {
-			if err := r.kvStore.Put(r.kvCfg, r.kvFingerprint, committedTokens, kv); err != nil {
-				slog.Warn("kvstore put failed", "model", r.meta.Name, "tokens", len(committedTokens), "error", err)
-			} else {
-				slog.Debug("kvstore checkpoint saved", "model", r.meta.Name, "tokens", len(committedTokens))
+		// Transfer ownership of the final live on-device KV cache directly into Tier 1 (VRAM)
+		// without copying to host or blocking on disk I/O.
+		decodeOpts.OnFinalKVCache = func(committedTokens []int32, kv kvcache.KVCacheTensors) bool {
+			return r.kvStore.PutOwnedOnDevice(r.kvCfg, r.kvFingerprint, committedTokens, kv)
+		}
+		// Only enable mid-prefill chunking on long uncached prompts (> 2048 tokens) so short/medium
+		// prompts run in a single fast Const(0) FlashAttention pass without reading weights multiple times.
+		uncachedLen := len(promptIDs) - initPos
+		chunkThreshold := max(2048, r.kvStore.BlockSize()*4)
+		if uncachedLen > chunkThreshold {
+			decodeOpts.PrefillChunkSize = r.kvStore.BlockSize()
+			decodeOpts.OnKVCacheCheckpoint = func(committedTokens []int32, kv kvcache.KVCacheTensors) {
+				if err := r.kvStore.Put(r.kvCfg, r.kvFingerprint, committedTokens, kv); err != nil {
+					slog.Warn("kvstore checkpoint put failed", "model", r.meta.Name, "tokens", len(committedTokens), "error", err)
+				}
 			}
 		}
 	}

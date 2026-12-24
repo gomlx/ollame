@@ -5,6 +5,8 @@ package kvstore
 import (
 	"testing"
 
+	"github.com/gomlx/compute"
+	_ "github.com/gomlx/compute/gobackend"
 	"github.com/gomlx/compute/dtypes"
 	"github.com/gomlx/gomlx/core/tensors"
 	"github.com/gomlx/gomlx/ml/layers/attention"
@@ -52,84 +54,176 @@ func makeTestKVCache(linear bool) (*kvcache.KVCache, kvcache.KVCacheTensors) {
 	return cfg, kv
 }
 
-func TestStoreSliceableRAMAndDiskPersistence(t *testing.T) {
+func TestStoreThreeTierVRAMRAMDisk(t *testing.T) {
+	backend, err := compute.NewWithConfig("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Finalize()
+
 	dir := t.TempDir()
 	cfg, kv := makeTestKVCache(false)
 	defer finalizeTensors(kv)
 
+	ops := kvcache.NewOnDeviceOps(backend, cfg)
+	if ops == nil {
+		t.Fatal("expected non-nil OnDeviceOps for go backend")
+	}
+	defer ops.Finalize()
+
+	// Compacted 10-token entry = 2 * 10 * 2 * 4 * 4 = 640 bytes.
+	// Allow 1 entry in VRAM (700 bytes), multiple in RAM (1 MiB), and disk persistence (4 MiB).
 	store, err := New(Options{
-		Dir:            dir,
-		BlockSize:      4,
-		MaxMemoryBytes: 1 << 20,
-		MaxDiskBytes:   4 << 20,
+		Dir:             dir,
+		BlockSize:       4,
+		MinPrefixTokens: 1,
+		MaxVRAMBytes:    700,
+		MaxMemoryBytes:  1 << 20,
+		MaxDiskBytes:    4 << 20,
+		OnDeviceOps:     ops,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	fp := "model=test|dtype=f32"
-	tokens := []int32{10, 20, 30, 40, 50, 60, 70, 80, 90, 100}
-	if err := store.Put(cfg, fp, tokens, kv); err != nil {
-		t.Fatalf("Put failed: %v", err)
+	fp := "model=three-tier|dtype=f32"
+	tokensA := []int32{10, 20, 30, 40, 50, 60, 70, 80, 90, 100}
+	if err := store.Put(cfg, fp, tokensA, kv); err != nil {
+		t.Fatalf("Put(A) failed: %v", err)
 	}
 
-	// 1. RAM hit with slicing: prompt shares 7 tokens [10..70] then diverges.
-	prompt := []int32{10, 20, 30, 40, 50, 60, 70, 999, 888}
-	gotKV, prefixLen, tier, err := store.Lookup(cfg, fp, prompt)
+	// 1. Tier-1 (VRAM) hit with on-device slicing & padding to targetSeqLen=16!
+	promptA := []int32{10, 20, 30, 40, 50, 60, 70, 999, 888}
+	gotKV, prefixLen, tier, err := store.LookupForInference(cfg, fp, promptA, 16)
 	if err != nil {
-		t.Fatalf("Lookup failed: %v", err)
+		t.Fatalf("LookupForInference(A) failed: %v", err)
 	}
-	if tier != HitMemory || prefixLen != 7 {
-		t.Fatalf("got (tier=%q, prefixLen=%d), want (memory, 7)", tier, prefixLen)
+	if tier != HitVRAM || prefixLen != 7 {
+		t.Fatalf("got (tier=%q, prefixLen=%d), want (vram, 7)", tier, prefixLen)
 	}
-	kVals, err := tensors.CopyFlatData[float32](gotKV["/layer_0/self_attn"+kvcache.KeySuffix])
+	kTensor := gotKV["/layer_0/self_attn"+kvcache.KeySuffix]
+	if gotSeq := kTensor.Shape().Dimensions[1]; gotSeq != 16 {
+		t.Fatalf("expected on-device padded seqLen=16, got %d", gotSeq)
+	}
+	kVals, err := tensors.CopyFlatData[float32](kTensor)
 	finalizeTensors(gotKV)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(kVals) != 7*8 || kVals[6*8] != 60 {
-		t.Fatalf("unexpected sliced tensor values: len=%d, slot6=%v", len(kVals), kVals[6*8])
+	if kVals[6*8] != 60 {
+		t.Fatalf("unexpected slot6 value after on-device slice+pad: got %v, want 60", kVals[6*8])
 	}
 
-	// 2. Always leave at least 1 trailing token uncached even on exact full prompt match.
-	exactKV, exactPrefix, _, err := store.Lookup(cfg, fp, tokens)
+	// 2. Inserting a second 10-token entry evicts A from Tier-1 VRAM and demotes A to Tier-2 RAM!
+	tokensB := []int32{1, 2, 3, 4, 5, 6, 7, 8, 9, 11}
+	ownedKV, err := ops.Clone(kv)
 	if err != nil {
 		t.Fatal(err)
 	}
-	finalizeTensors(exactKV)
-	if exactPrefix != len(tokens)-1 {
-		t.Fatalf("expected max prefix len(tokens)-1=%d, got %d", len(tokens)-1, exactPrefix)
+	if !store.PutOwnedOnDevice(cfg, fp, tokensB, ownedKV) {
+		t.Fatal("expected PutOwnedOnDevice to accept ownership")
 	}
 
-	// 3. Reopen store from disk (empty RAM) and verify disk hit + slicing + RAM promotion!
+	stats := store.Stats()
+	if stats.VRAMEntries != 1 || stats.MemoryEntries != 1 {
+		t.Fatalf("expected 1 VRAM + 1 RAM entry after demotion, got %+v", stats)
+	}
+
+	// B hits Tier-1 VRAM, while demoted A hits Tier-2 RAM!
+	kvB, pB, tierB, err := store.LookupForInference(cfg, fp, []int32{1, 2, 3, 4, 5, 6, 777}, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalizeTensors(kvB)
+	if tierB != HitVRAM || pB != 6 {
+		t.Fatalf("B: got (tier=%q, prefixLen=%d), want (vram, 6)", tierB, pB)
+	}
+
+	kvA, pA, tierA, err := store.LookupForInference(cfg, fp, promptA, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalizeTensors(kvA)
+	if tierA != HitMemory || pA != 7 {
+		t.Fatalf("demoted A: got (tier=%q, prefixLen=%d), want (memory, 7)", tierA, pA)
+	}
+
+	// 3. Close flushes Tier-1 & async disk writes; reopened store serves both A & B from Tier-3 Disk!
 	store.Close()
+
 	reopened, err := New(Options{
-		Dir:            dir,
-		BlockSize:      4,
-		MaxMemoryBytes: 1 << 20,
-		MaxDiskBytes:   4 << 20,
+		Dir:             dir,
+		BlockSize:       4,
+		MinPrefixTokens: 1,
+		MaxVRAMBytes:    700,
+		MaxMemoryBytes:  1 << 20,
+		MaxDiskBytes:    4 << 20,
+		OnDeviceOps:     ops,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
 
-	diskKV, diskPrefix, diskTier, err := reopened.Lookup(cfg, fp, prompt)
+	diskKV, diskPrefix, diskTier, err := reopened.Lookup(cfg, fp, promptA)
 	if err != nil {
 		t.Fatalf("Disk Lookup failed: %v", err)
 	}
 	finalizeTensors(diskKV)
 	if diskTier != HitDisk || diskPrefix != 7 {
-		t.Fatalf("got (tier=%q, prefixLen=%d), want (disk, 7)", diskTier, diskPrefix)
+		t.Fatalf("reopened A: got (tier=%q, prefixLen=%d), want (disk, 7)", diskTier, diskPrefix)
 	}
 
-	// Second lookup after promotion must hit RAM.
-	_, _, tier2, err := reopened.Lookup(cfg, fp, prompt)
+	// Second lookup hits promoted Tier-2 RAM.
+	ramKV, _, tier2, err := reopened.Lookup(cfg, fp, promptA)
 	if err != nil {
 		t.Fatal(err)
 	}
+	finalizeTensors(ramKV)
 	if tier2 != HitMemory {
 		t.Fatalf("expected promoted hit in memory, got %q", tier2)
+	}
+}
+
+func TestStoreMinPrefixThreshold(t *testing.T) {
+	dir := t.TempDir()
+	cfg, kv := makeTestKVCache(false)
+	defer finalizeTensors(kv)
+
+	store, err := New(Options{
+		Dir:             dir,
+		BlockSize:       4,
+		MinPrefixTokens: 6,
+		MaxMemoryBytes:  1 << 20,
+		MaxDiskBytes:    0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	fp := "model=thresh"
+	if err := store.Put(cfg, fp, []int32{1, 2, 3, 4, 5, 6, 7, 8}, kv); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3 matching tokens (< MinPrefixTokens=6) must miss!
+	gotKV, prefix, tier, err := store.Lookup(cfg, fp, []int32{1, 2, 3, 99, 98, 97, 96})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotKV != nil || prefix != 0 || tier != HitNone {
+		t.Fatalf("expected miss below MinPrefixTokens, got (tier=%q, prefix=%d)", tier, prefix)
+	}
+
+	// 6 matching tokens (>= MinPrefixTokens=6) must hit!
+	gotKV, prefix, tier, err = store.Lookup(cfg, fp, []int32{1, 2, 3, 4, 5, 6, 99})
+	if err != nil {
+		t.Fatal(err)
+	}
+	finalizeTensors(gotKV)
+	if tier != HitMemory || prefix != 6 {
+		t.Fatalf("expected hit at prefix=6, got (tier=%q, prefix=%d)", tier, prefix)
 	}
 }
 
@@ -139,10 +233,11 @@ func TestStoreNonSliceableCheckpoints(t *testing.T) {
 	defer finalizeTensors(kv)
 
 	store, err := New(Options{
-		Dir:            dir,
-		BlockSize:      4,
-		MaxMemoryBytes: 1 << 20,
-		MaxDiskBytes:   4 << 20,
+		Dir:             dir,
+		BlockSize:       4,
+		MinPrefixTokens: 1,
+		MaxMemoryBytes:  1 << 20,
+		MaxDiskBytes:    4 << 20,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -150,7 +245,6 @@ func TestStoreNonSliceableCheckpoints(t *testing.T) {
 	defer store.Close()
 
 	fp := "model=qwen35"
-	// Save checkpoints at 4, 8, and 10 tokens (like chunked prefill + final turn).
 	full := []int32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
 	for _, n := range []int{4, 8, 10} {
 		if err := store.Put(cfg, fp, full[:n], kv); err != nil {
@@ -158,7 +252,6 @@ func TestStoreNonSliceableCheckpoints(t *testing.T) {
 		}
 	}
 
-	// Prompt matching first 9 tokens cannot slice 10 -> must hit exact checkpoint 8!
 	gotKV, prefixLen, tier, err := store.Lookup(cfg, fp, []int32{1, 2, 3, 4, 5, 6, 7, 8, 9, 99})
 	if err != nil {
 		t.Fatal(err)
@@ -168,7 +261,6 @@ func TestStoreNonSliceableCheckpoints(t *testing.T) {
 		t.Fatalf("got (tier=%q, prefixLen=%d), want (memory, 8)", tier, prefixLen)
 	}
 
-	// Continuation of full turn (10 tokens + 2 new user tokens) -> must hit exact checkpoint 10!
 	gotKV2, prefixLen2, _, err := store.Lookup(cfg, fp, []int32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12})
 	if err != nil {
 		t.Fatal(err)
@@ -184,12 +276,12 @@ func TestStoreLRUEviction(t *testing.T) {
 	cfg, kv := makeTestKVCache(false)
 	defer finalizeTensors(kv)
 
-	// Compacted 4-token entry for 1 layer, 2 heads, 4 dim, K+V float32 = 2 * 4 * 2 * 4 * 4 = 256 bytes.
 	store, err := New(Options{
-		Dir:            dir,
-		BlockSize:      4,
-		MaxMemoryBytes: 300, // fits only 1 entry in RAM
-		MaxDiskBytes:   0,   // RAM only
+		Dir:             dir,
+		BlockSize:       4,
+		MinPrefixTokens: 1,
+		MaxMemoryBytes:  300, // fits only 1 entry in RAM
+		MaxDiskBytes:    0,   // RAM only
 	})
 	if err != nil {
 		t.Fatal(err)

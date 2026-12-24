@@ -37,18 +37,16 @@ For `meta-models/Muse-Glimmer-1.5-30B-GGUF` (19+ GB), when no explicit backend i
 
 ## Prefix KV-Cache Chunking, Hashing, and Slicing Scheme
 
-To support fast prefix reuse across multi-turn chats and shared system/document prompts for **both** pure-attention models (like Muse Glimmer) and hybrid linear-attention models (like Qwen3.5 with Gated DeltaNet), we designed a two-tier (in-memory LRU + on-disk LRU) KV-cache store (`internal/kvstore`) with the following scheme:
+To support fast prefix reuse across multi-turn chats and shared system/document prompts for **both** pure-attention models (like Muse Glimmer) and hybrid linear-attention models (like Qwen3.5 with Gated DeltaNet), we designed a three-tier (**On-Device VRAM → Host RAM → Async Disk**) LRU KV-cache store (`internal/kvstore`) with the following scheme:
 
-- **Block size `N`**: Configurable via `kv_cache_block_size` (default `512` tokens).
+- **Tier 1 (On-Device VRAM, default `kv_cache_max_vram = 512MiB`)**: Keeps compacted KV snapshots directly in GPU VRAM (or backend memory). Compacting, slicing to a shared prefix, cloning, and padding back to `targetSeqLen` all execute 100% on-device via small compiled GoMLX graphs (`kvcache.OnDeviceOps` using `DynamicPad` + non-aliasing `Add(x, 0)`), avoiding GPU↔host transfers on hits. Generation transfers ownership of its live final KV tensors directly via `OnFinalKVCache` (zero-copy handoff).
+- **Tier 2 (Host RAM, default `kv_cache_max_memory = 2GiB`)**: Receives evicted Tier-1 snapshots (demoted via `CompactTensors`) and serves warm multi-conversation prefix hits.
+- **Tier 3 (Async Disk, default `kv_cache_max_disk = 16GiB`)**: Persists snapshots under `<cacheDir>/<sanitized-model>/kvcache/<hash>.kvcache` using a background writer goroutine (never blocking inference or prefill), evicted LRU when exceeding `kv_cache_max_disk`.
+- **Block size `N` & minimum prefix threshold**: Configurable via `kv_cache_block_size` (default `512` tokens). Lookups require at least `64` matching leading tokens (`DefaultMinPrefixTokens`) so tiny 2–3 token coincidences (e.g. `<bos>Question:`) never incur cache-restore overhead.
 - **Rolling prefix hashes**: For a token sequence `t[0..L)`, we compute chained SHA-256 block hashes `H_k = SHA256(H_{k-1} || modelConfigFingerprint || t[(k-1)*N : k*N])` for every block boundary `k*N`, plus the full-sequence hash `H_full` for the exact turn end (so multi-turn chat resumes with zero recomputation even when turns are shorter than 512 tokens!).
-- **Slicing vs. Checkpoints**:
-  - For **sliceable** caches (`KVCache.IsSliceable(L) == true`: no `LinearLayer` and no wrapped `LocalLayer`), a single snapshot at length `L` can be sliced down to any prefix `P < L` using `KVCache.SliceTensors`, and we index its block boundaries AND exact token prefix so partial matches down to the exact shared token prefix can be sliced directly!
-  - For **non-sliceable** caches (hybrid Gated DeltaNet in Qwen3.5, or Muse Glimmer once past its sliding window), recurrent/ring states cannot be rolled backward, so chunked prefill (`PrefillChunkSize = 512`) captures exact checkpoints at every multiple of `N` (512, 1024, 1536, ...) plus the final turn length!
+- **Single-pass vs. chunked prefill**: Prompts up to `max(2048, 4*N)` uncached tokens run in a single fast `Const(0)` FlashAttention prefill pass (avoiding multiple weight reads), checkpointing once at turn end via `OnFinalKVCache`. Longer prompts (`> 2048` uncached tokens) enable chunked prefill (`PrefillChunkSize = N`) to bound peak activation memory and emit rolling checkpoints.
 - **Always leave >= 1 token to prefill**: Even if 100% of a prompt is cached, we restore at most `len(prompt) - 1` tokens so the final token is always evaluated to produce fresh next-token logits (and draft hidden states) without ever storing huge vocab-sized logits in the cache.
-- **On-disk storage**: Stored under `<cacheDir>/<sanitized-model>/kvcache/<hash>.kvcache` using a compact binary header + raw tensor bytes (dtype, shape, scope key, raw payload), evicted LRU when exceeding `kv_cache_max_disk`. In-memory entries are evicted LRU when exceeding `kv_cache_max_memory` (demoting to disk if enabled).
 - **Model config fingerprint**: The cache key includes a fingerprint of `(modelSpec, ggufFile, computeDType, kvDType, numCtx)` so changing `kv_dtype` or quantization never loads incompatible tensors.
-
-- **Question**: Is `512` a good default block size, and should on-disk KV-cache persistence be enabled by default (e.g. `16GiB`) or opt-in? Currently enabled by default with `2GiB` RAM and `16GiB` disk limits.
 
 ## Ollama Protocol Coverage & Differences
 

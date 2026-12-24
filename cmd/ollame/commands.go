@@ -282,7 +282,7 @@ func cmdCache(args []string) error {
 			return nil
 		}
 		tw := tabwriter.NewWriter(os.Stdout, 0, 0, 3, ' ', 0)
-		fmt.Fprintln(tw, "MODEL\tBLOCK\tRAM\tDISK\tHITS (RAM/DISK)\tMISSES")
+		fmt.Fprintln(tw, "MODEL\tBLOCK\tVRAM\tRAM\tDISK\tHITS (VRAM/RAM/DISK)\tMISSES")
 		names := make([]string, 0, len(resp.Models))
 		for k := range resp.Models {
 			names = append(names, k)
@@ -290,11 +290,12 @@ func cmdCache(args []string) error {
 		slices.Sort(names)
 		for _, name := range names {
 			st := resp.Models[name]
-			fmt.Fprintf(tw, "%s\t%d\t%s / %s (%d)\t%s / %s (%d)\t%d / %d\t%d\n",
+			fmt.Fprintf(tw, "%s\t%d\t%s / %s (%d)\t%s / %s (%d)\t%s / %s (%d)\t%d / %d / %d\t%d\n",
 				name, st.BlockSize,
+				humanize.Bytes(st.VRAMBytes), humanize.Bytes(st.MaxVRAMBytes), st.VRAMEntries,
 				humanize.Bytes(st.MemoryBytes), humanize.Bytes(st.MaxMemoryBytes), st.MemoryEntries,
 				humanize.Bytes(st.DiskBytes), humanize.Bytes(st.MaxDiskBytes), st.DiskEntries,
-				st.MemoryHits, st.DiskHits, st.Misses)
+				st.VRAMHits, st.MemoryHits, st.DiskHits, st.Misses)
 		}
 		return tw.Flush()
 	case "clear":

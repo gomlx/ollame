@@ -42,7 +42,7 @@ ollame/
 │   └── commands.go
 └── internal/
     ├── config/                # Platform-aware config/cache paths + server.conf / <model>.conf
-    ├── kvstore/               # Prefix KV-cache (chunk-hashed RAM LRU + disk LRU + slicing)
+    ├── kvstore/               # 3-tier prefix KV-cache (on-device VRAM → host RAM → async disk LRU)
     ├── registry/              # Model resolution, aliases, go-huggingface/hub wrapper, metadata JSON
     ├── engine/                # Extensible ModelRunner, LLMRunner, chat templates, thinking parser, keep-alive
     └── server/                # Ollama-compatible (/api/*) + OpenAI-compatible (/v1/*) HTTP API server
@@ -58,10 +58,9 @@ ollame/
 - Large models like `meta-models/Muse-Glimmer-1.5-30B-GGUF` (~19 GB) require `GOMLX_BACKEND=cuda` (32 GB+ VRAM recommended); smaller models like `ggml-org/Qwen3.5-4B-GGUF:Q4_K_M` run on both `go` (CPU) and `cuda`.
 
 ### Prefix KV-Cache (`internal/kvstore`)
-- Uses chained SHA-256 block hashes every `N` tokens (default `N = 512`), keyed by a model configuration fingerprint (`modelSpec`, `ggufFile`, `computeDType`, `kvDType`, `numCtx`).
-- Supports **both** sliceable pure-attention caches (truncated to any matching prefix via `kvcache.KVCache.SliceTensors`) and non-sliceable caches (hybrid Gated DeltaNet layers in Qwen3.5 or wrapped sliding windows in Muse Glimmer), which checkpoint at every `N`-token chunk boundary and turn end.
-- Always leaves at least 1 uncached prompt token so the final prefill step produces fresh next-token logits (and draft hidden states).
-- Bounded by configurable RAM (`kv_cache_max_memory`) and disk (`kv_cache_max_disk`) LRU budgets under `<cacheDir>/<sanitized-model>/kvcache/`.
+- Three-tier LRU hierarchy: **Tier 1 On-Device VRAM** (`kv_cache_max_vram`, default `512MiB`, using `kvcache.OnDeviceOps` GoMLX graphs to compact/slice/pad 100% on-device with zero host transfers) → **Tier 2 Host RAM** (`kv_cache_max_memory`, default `2GiB`) → **Tier 3 Async Disk** (`kv_cache_max_disk`, default `16GiB`, written by a background goroutine under `<cacheDir>/<sanitized-model>/kvcache/`).
+- Uses chained SHA-256 block hashes every `N` tokens (default `N = 512`), keyed by a model configuration fingerprint (`modelSpec`, `ggufFile`, `computeDType`, `kvDType`, `numCtx`), requiring at least `64` matching leading tokens (`DefaultMinPrefixTokens`) and always leaving at least 1 uncached prompt token.
+- Supports **both** sliceable pure-attention caches and non-sliceable caches (hybrid Gated DeltaNet in Qwen3.5 or wrapped sliding windows); prompts ≤ 2,048 uncached tokens run in a single fast `Const(0)` prefill pass and transfer ownership at turn end via `OnFinalKVCache`.
 
 ### Configuration & Cache Directories
 - Config directory: `$OLLAME_CONFIG_DIR` -> `$XDG_CONFIG_HOME/ollame` -> `os.UserConfigDir()/ollame` (`~/.config/ollame` on Linux).

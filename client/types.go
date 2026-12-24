@@ -292,12 +292,16 @@ type VersionResponse struct {
 type CacheStatsEntry struct {
 	Dir            string `json:"dir,omitempty"`
 	BlockSize      int    `json:"block_size"`
+	VRAMEntries    int    `json:"vram_entries"`
+	VRAMBytes      int64  `json:"vram_bytes"`
+	MaxVRAMBytes   int64  `json:"max_vram_bytes"`
 	MemoryEntries  int    `json:"memory_entries"`
 	MemoryBytes    int64  `json:"memory_bytes"`
 	MaxMemoryBytes int64  `json:"max_memory_bytes"`
 	DiskEntries    int    `json:"disk_entries"`
 	DiskBytes      int64  `json:"disk_bytes"`
 	MaxDiskBytes   int64  `json:"max_disk_bytes"`
+	VRAMHits       int64  `json:"vram_hits"`
 	MemoryHits     int64  `json:"memory_hits"`
 	DiskHits       int64  `json:"disk_hits"`
 	Misses         int64  `json:"misses"`

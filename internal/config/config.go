@@ -31,10 +31,13 @@ const (
 	// DefaultKVCacheBlockSize is the token chunk size N used for rolling KV-cache block hashes.
 	DefaultKVCacheBlockSize = 512
 
-	// DefaultKVCacheMaxMemory is the default RAM budget for the prefix KV-cache (2 GiB).
+	// DefaultKVCacheMaxVRAM is the default on-device VRAM budget for Tier 1 of the prefix KV-cache (512 MiB).
+	DefaultKVCacheMaxVRAM = 512 << 20
+
+	// DefaultKVCacheMaxMemory is the default host RAM budget for Tier 2 of the prefix KV-cache (2 GiB).
 	DefaultKVCacheMaxMemory = 2 << 30
 
-	// DefaultKVCacheMaxDisk is the default on-disk budget for the prefix KV-cache (16 GiB).
+	// DefaultKVCacheMaxDisk is the default on-disk budget for Tier 3 of the prefix KV-cache (16 GiB).
 	DefaultKVCacheMaxDisk = 16 << 30
 )
 
@@ -160,6 +163,7 @@ type ServerConfig struct {
 	DefaultNumCtx    int
 	Draft            string
 	KVCacheBlockSize int
+	KVCacheMaxVRAM   int64
 	KVCacheMaxMemory int64
 	KVCacheMaxDisk   int64
 	KVCacheDir       string
@@ -187,6 +191,7 @@ func DefaultServerConfig() *ServerConfig {
 		DefaultNumCtx:    DefaultNumCtx,
 		Draft:            "auto",
 		KVCacheBlockSize: DefaultKVCacheBlockSize,
+		KVCacheMaxVRAM:   DefaultKVCacheMaxVRAM,
 		KVCacheMaxMemory: DefaultKVCacheMaxMemory,
 		KVCacheMaxDisk:   DefaultKVCacheMaxDisk,
 		Aliases:          DefaultAliases(),
@@ -247,6 +252,12 @@ func LoadServerConfig(paths Paths) (*ServerConfig, error) {
 				return nil, fmt.Errorf("%s: invalid kv_cache_block_size %q", filePath, v)
 			}
 			cfg.KVCacheBlockSize = n
+		case "kv_cache_max_vram":
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return nil, fmt.Errorf("%s: invalid kv_cache_max_vram %q: %w", filePath, v, err)
+			}
+			cfg.KVCacheMaxVRAM = b
 		case "kv_cache_max_memory":
 			b, err := ParseByteSize(v)
 			if err != nil {
@@ -290,6 +301,7 @@ type ModelConfig struct {
 	Think            *bool
 	KeepAlive        *time.Duration
 	KVCacheBlockSize int
+	KVCacheMaxVRAM   *int64
 	KVCacheMaxMemory *int64
 	KVCacheMaxDisk   *int64
 }
@@ -403,6 +415,12 @@ func applyModelKV(cfg *ModelConfig, kv map[string]string, filePath string) error
 				return fmt.Errorf("%s: invalid kv_cache_block_size %q", filePath, v)
 			}
 			cfg.KVCacheBlockSize = n
+		case "kv_cache_max_vram":
+			b, err := ParseByteSize(v)
+			if err != nil {
+				return fmt.Errorf("%s: invalid kv_cache_max_vram %q: %w", filePath, v, err)
+			}
+			cfg.KVCacheMaxVRAM = &b
 		case "kv_cache_max_memory":
 			b, err := ParseByteSize(v)
 			if err != nil {
