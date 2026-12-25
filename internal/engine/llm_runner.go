@@ -675,6 +675,19 @@ func (r *LLMRunner) encodePrompt(text string, raw bool) []int32 {
 	ids := r.tokenizer.Encode(text)
 	_ = r.tokenizer.With(tapi.EncodeOptions{AddSpecialTokens: true})
 
+	// Some models (e.g. Gemma 4) require a leading BOS token for raw completions, but their
+	// tokenizer.json TemplateProcessing post_processor does not insert one automatically.
+	// Prepend BOSPrefix's token ID when raw=true and the encoded sequence does not already start with it.
+	if raw && r.template.BOSPrefix != "" {
+		if ttid, ok := r.tokenizer.(tokenIDLookup); ok {
+			if bosID, ok := ttid.TokenToID(r.template.BOSPrefix); ok {
+				if len(ids) == 0 || ids[0] != bosID {
+					ids = append([]int{bosID}, ids...)
+				}
+			}
+		}
+	}
+
 	out := make([]int32, len(ids))
 	for i, id := range ids {
 		out[i] = int32(id)

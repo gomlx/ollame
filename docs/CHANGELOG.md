@@ -4,6 +4,10 @@ All notable changes to **Ollame** (`github.com/gomlx/ollame`) are documented in 
 
 ## Unreleased
 
+- 2026-12-25:
+  - `internal/engine`:
+    - Fixed `LLMRunner.encodePrompt` for `raw=true` completions on models whose `tokenizer.json` `TemplateProcessing` does not automatically insert BOS (such as `google/gemma-4-E2B-it`): prepends `template.BOSPrefix`'s token ID when missing from `ids[0]`, without duplicating BOS when already present. Added `TestEncodePromptRawPrependsMissingBOS` in `template_test.go`.
+
 - 2026-12-24:
   - Initial working release of **Ollame** (`github.com/gomlx/ollame`):
     - **Backends (`cmd/ollame/backends*.go`)**: Links `"go"` on all platforms, `"cuda"` on Linux/Windows (`!nocuda`), and `"mlx"` on macOS (`!nomlx`); intentionally excludes `xla` and `onnx`.
