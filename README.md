@@ -14,9 +14,26 @@
 
 **Ollame** is a cheerful, shameless, pure-Go knockoff of [Ollama](https://ollama.com) built to demonstrate [GoMLX](https://github.com/gomlx/gomlx) running real LLMs locally — on your CPU (`go` backend with SIMD/assembly), NVIDIA GPU (`cuda` backend — pure Go, zero CGo!), or Apple Silicon (`mlx:dynamic`).
 
-Inspired by the proud bootleg heritage of **Abibas** sneakers and **Mike** sportswear, Ollame speaks the Ollama HTTP protocol, copies the basic CLI commands you can learn in 30 seconds, pulls GGUF/SafeTensors models straight from Hugging Face and ModelScope, auto-loads companion DFlash2 speculative draft models when present, and packs a chunk-hashed RAM + disk prefix KV-cache so follow-up chat turns feel snappy.
+Inspired by the proud bootleg heritage of **Abibas** sneakers and **Mike** sportswear, Ollame speaks the Ollama HTTP protocol (plus OpenAI `/v1/*`), copies the basic CLI commands you can learn in 30 seconds, pulls GGUF/SafeTensors models straight from Hugging Face and ModelScope, auto-loads companion DFlash2 speculative draft models when present, and packs a 3-tier VRAM + RAM + disk prefix KV-cache so follow-up chat turns feel snappy.
 
 Ultimately, it would be wonderful to have GoMLX as an optional inference engine inside Ollama itself — until then, there is **Ollame**.
+
+---
+
+## Wait — Can Pure Go Actually Be Fast?
+
+Yes! Here is a quick apples-to-apples benchmark of **Ollame** (pure-Go GoMLX `cuda` backend, `CGO_ENABLED=0`) against **Ollama `0.40.25`** (`llama.cpp` CUDA) on an NVIDIA RTX 5090 using `lm_eval` on **GSM8K** (5-shot, `--limit 100`, `temp=0`, `max_gen_toks=512`, `num_ctx=4096`):
+
+| Model (Quant) | Engine | GSM8K (Strict / Flex) | Prefill (tok/s) | Decode (tok/s) | Wall (100 Q) |
+| :--- | :--- | :---: | ---: | ---: | ---: |
+| **Qwen3.5 4B** (`Q4_K_M`) | Ollama (`llama.cpp`) | 75.0% / 76.0% | 13,836.5 | 313.9 | 53.2 s |
+| | **Ollame (GoMLX CUDA)** | **83.0% / 83.0%** | **15,884.1** *(1.15×)* | **367.6** *(1.17×)* | **50.3 s** |
+| **Gemma 4 E2B** (`BF16`) | Ollama (`llama.cpp`) | 47.0% / 50.0% | 27,764.8 | 245.2 | 57.5 s |
+| | **Ollame (GoMLX CUDA)** | **49.0% / 52.0%** | **33,895.6** *(1.22×)* | **256.2** *(1.04×)* | **53.6 s** |
+| **Muse Glimmer 1.5 30B** (`Q4_K_S` + DFlash2) | Ollama (`llama.cpp`) | 94.0% / 94.0% | 3,525.6 | 276.2 | 61.3 s |
+| | **Ollame (GoMLX CUDA)** | **95.0% / 95.0%** | **4,517.9** *(1.28×)* | **356.5** *(1.29×)* | **51.5 s** |
+
+Full methodology, hardware details, and reproducibility scripts: [`docs/benchmarks/ollame-cuda.md`](docs/benchmarks/ollame-cuda.md), [`docs/benchmarks/ollama-cuda.md`](docs/benchmarks/ollama-cuda.md), and [`docs/benchmarks/bench_gsm8k.py`](docs/benchmarks/bench_gsm8k.py).
 
 ---
 
