@@ -22,6 +22,8 @@ Ultimately, it would be wonderful to have GoMLX as an optional inference engine 
 
 ## Wait — Can Pure Go Actually Be Fast?
 
+<img align="right" src="docs/ollame-race.png" alt="Ollame Mascot Racing (and winning!?)" width="240px"/>
+
 Yes! Here is a quick apples-to-apples benchmark of **Ollame** (pure-Go GoMLX `cuda` backend, `CGO_ENABLED=0`) against **Ollama `0.40.25`** (`llama.cpp` CUDA) on an NVIDIA RTX 5090 using `lm_eval` on **GSM8K** (5-shot, `--limit 100`, `temp=0`, `max_gen_toks=512`, `num_ctx=4096`):
 
 | Model (Quant) | Engine | GSM8K (Strict / Flex) | Prefill (tok/s) | Decode (tok/s) | Wall (100 Q) |
@@ -34,6 +36,8 @@ Yes! Here is a quick apples-to-apples benchmark of **Ollame** (pure-Go GoMLX `cu
 | | **Ollame (GoMLX CUDA)** | **95.0% / 95.0%** | **4,517.9** *(1.28×)* | **356.5** *(1.29×)* | **51.5 s** |
 
 Full methodology, hardware details, and reproducibility scripts: [`docs/benchmarks/ollame-cuda.md`](docs/benchmarks/ollame-cuda.md), [`docs/benchmarks/ollama-cuda.md`](docs/benchmarks/ollama-cuda.md), and [`docs/benchmarks/bench_gsm8k.py`](docs/benchmarks/bench_gsm8k.py).
+
+**What's the catch?** GoMLX doesn't yet match Ollama (`llama.cpp`) in hardware coverage or breadth of supported models, ops, and quantization formats. That said, getting a new model supported and tuned in GoMLX has been surprisingly fast — so far, every model I've tried has matched or beaten Ollama (on both CPU and CUDA) within a day or two.
 
 ---
 
