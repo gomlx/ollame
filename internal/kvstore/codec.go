@@ -17,19 +17,38 @@ import (
 )
 
 const (
-	fileMagic   = "OKVC"
-	fileVersion = uint32(1)
+	fileMagic     = "OKVC"
+	fileVersionV1 = uint32(1)
+	fileVersionV2 = uint32(2)
+	fileVersion   = fileVersionV2
 )
 
 type diskHeader struct {
-	Fingerprint string
-	NumTokens   int
-	Sliceable   bool
-	Tokens      []int32
-	NumTensors  int
+	Fingerprint      string
+	NumTokens        int
+	Sliceable        bool
+	Tokens           []int32
+	NumTensors       int
+	DraftFingerprint string
+	DraftContextLen  int
+	DraftSliceable   bool
+	NumDraftTensors  int
 }
 
-func writeCacheFile(path, fingerprint string, tokens []int32, sliceable bool, kv kvcache.KVCacheTensors) (int64, error) {
+type diskDraftPayload struct {
+	fingerprint string
+	contextLen  int
+	sliceable   bool
+	kv          kvcache.KVCacheTensors
+}
+
+func writeCacheFile(
+	path, fingerprint string,
+	tokens []int32,
+	sliceable bool,
+	kv kvcache.KVCacheTensors,
+	draft *diskDraftPayload,
+) (int64, error) {
 	tmpPath := path + ".tmp"
 	f, err := os.Create(tmpPath)
 	if err != nil {
@@ -41,61 +60,29 @@ func writeCacheFile(path, fingerprint string, tokens []int32, sliceable bool, kv
 	}
 
 	bw := bufio.NewWriterSize(f, 256*1024)
-	if err := writeHeader(bw, fingerprint, tokens, sliceable, len(kv)); err != nil {
+	var draftFp string
+	var draftCtxLen int
+	var draftSliceable bool
+	var draftKV kvcache.KVCacheTensors
+	if draft != nil && len(draft.kv) > 0 && draft.contextLen > 0 {
+		draftFp = draft.fingerprint
+		draftCtxLen = draft.contextLen
+		draftSliceable = draft.sliceable
+		draftKV = draft.kv
+	}
+
+	if err := writeHeader(bw, fingerprint, tokens, sliceable, len(kv), draftFp, draftCtxLen, draftSliceable, len(draftKV)); err != nil {
 		cleanup()
 		return 0, err
 	}
-
-	keys := make([]string, 0, len(kv))
-	for k := range kv {
-		keys = append(keys, k)
+	if err := writeTensorMap(bw, kv); err != nil {
+		cleanup()
+		return 0, err
 	}
-	slices.Sort(keys)
-
-	for _, k := range keys {
-		t := kv[k]
-		if t == nil {
-			cleanup()
-			return 0, fmt.Errorf("nil tensor for key %q", k)
-		}
-		if err := writeString(bw, k); err != nil {
+	if len(draftKV) > 0 {
+		if err := writeTensorMap(bw, draftKV); err != nil {
 			cleanup()
 			return 0, err
-		}
-		sh := t.Shape()
-		if err := binary.Write(bw, binary.LittleEndian, uint32(sh.DType)); err != nil {
-			cleanup()
-			return 0, err
-		}
-		if err := binary.Write(bw, binary.LittleEndian, uint32(len(sh.Dimensions))); err != nil {
-			cleanup()
-			return 0, err
-		}
-		for _, d := range sh.Dimensions {
-			if err := binary.Write(bw, binary.LittleEndian, int32(d)); err != nil {
-				cleanup()
-				return 0, err
-			}
-		}
-		byteSize := uint64(sh.ByteSize())
-		if err := binary.Write(bw, binary.LittleEndian, byteSize); err != nil {
-			cleanup()
-			return 0, err
-		}
-		var writeErr error
-		if err := t.ConstBytes(func(data []byte) {
-			if uint64(len(data)) != byteSize {
-				writeErr = fmt.Errorf("tensor %q byte size mismatch: got %d, want %d", k, len(data), byteSize)
-				return
-			}
-			_, writeErr = bw.Write(data)
-		}); err != nil {
-			cleanup()
-			return 0, err
-		}
-		if writeErr != nil {
-			cleanup()
-			return 0, writeErr
 		}
 	}
 
@@ -120,6 +107,54 @@ func writeCacheFile(path, fingerprint string, tokens []int32, sliceable bool, kv
 	return fileSize, nil
 }
 
+func writeTensorMap(bw *bufio.Writer, kv kvcache.KVCacheTensors) error {
+	keys := make([]string, 0, len(kv))
+	for k := range kv {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	for _, k := range keys {
+		t := kv[k]
+		if t == nil {
+			return fmt.Errorf("nil tensor for key %q", k)
+		}
+		if err := writeString(bw, k); err != nil {
+			return err
+		}
+		sh := t.Shape()
+		if err := binary.Write(bw, binary.LittleEndian, uint32(sh.DType)); err != nil {
+			return err
+		}
+		if err := binary.Write(bw, binary.LittleEndian, uint32(len(sh.Dimensions))); err != nil {
+			return err
+		}
+		for _, d := range sh.Dimensions {
+			if err := binary.Write(bw, binary.LittleEndian, int32(d)); err != nil {
+				return err
+			}
+		}
+		byteSize := uint64(sh.ByteSize())
+		if err := binary.Write(bw, binary.LittleEndian, byteSize); err != nil {
+			return err
+		}
+		var writeErr error
+		if err := t.ConstBytes(func(data []byte) {
+			if uint64(len(data)) != byteSize {
+				writeErr = fmt.Errorf("tensor %q byte size mismatch: got %d, want %d", k, len(data), byteSize)
+				return
+			}
+			_, writeErr = bw.Write(data)
+		}); err != nil {
+			return err
+		}
+		if writeErr != nil {
+			return writeErr
+		}
+	}
+	return nil
+}
+
 func readCacheHeader(path string) (diskHeader, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -129,20 +164,37 @@ func readCacheHeader(path string) (diskHeader, error) {
 	return decodeHeader(bufio.NewReader(f))
 }
 
-func readCacheFile(path string) (diskHeader, kvcache.KVCacheTensors, error) {
+func readCacheFile(path string) (diskHeader, kvcache.KVCacheTensors, kvcache.KVCacheTensors, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return diskHeader{}, nil, err
+		return diskHeader{}, nil, nil, err
 	}
 	defer f.Close()
 
 	br := bufio.NewReaderSize(f, 256*1024)
 	hdr, err := decodeHeader(br)
 	if err != nil {
-		return diskHeader{}, nil, err
+		return diskHeader{}, nil, nil, err
 	}
 
-	kv := make(kvcache.KVCacheTensors, hdr.NumTensors)
+	kv, err := readTensorMap(br, hdr.NumTensors, path)
+	if err != nil {
+		return diskHeader{}, nil, nil, err
+	}
+
+	var draftKV kvcache.KVCacheTensors
+	if hdr.NumDraftTensors > 0 {
+		draftKV, err = readTensorMap(br, hdr.NumDraftTensors, path)
+		if err != nil {
+			finalizeTensors(kv)
+			return diskHeader{}, nil, nil, err
+		}
+	}
+	return hdr, kv, draftKV, nil
+}
+
+func readTensorMap(br *bufio.Reader, count int, path string) (kvcache.KVCacheTensors, error) {
+	kv := make(kvcache.KVCacheTensors, count)
 	cleanup := func() {
 		for _, t := range kv {
 			if t != nil {
@@ -151,45 +203,45 @@ func readCacheFile(path string) (diskHeader, kvcache.KVCacheTensors, error) {
 		}
 	}
 
-	for range hdr.NumTensors {
+	for range count {
 		key, err := readString(br)
 		if err != nil {
 			cleanup()
-			return diskHeader{}, nil, err
+			return nil, err
 		}
 		var dtypeRaw uint32
 		if err := binary.Read(br, binary.LittleEndian, &dtypeRaw); err != nil {
 			cleanup()
-			return diskHeader{}, nil, err
+			return nil, err
 		}
 		var rank uint32
 		if err := binary.Read(br, binary.LittleEndian, &rank); err != nil {
 			cleanup()
-			return diskHeader{}, nil, err
+			return nil, err
 		}
 		if rank > 16 {
 			cleanup()
-			return diskHeader{}, nil, fmt.Errorf("invalid tensor rank %d in %q", rank, path)
+			return nil, fmt.Errorf("invalid tensor rank %d in %q", rank, path)
 		}
 		dims := make([]int, rank)
 		for i := range rank {
 			var d int32
 			if err := binary.Read(br, binary.LittleEndian, &d); err != nil {
 				cleanup()
-				return diskHeader{}, nil, err
+				return nil, err
 			}
 			dims[i] = int(d)
 		}
 		var byteSize uint64
 		if err := binary.Read(br, binary.LittleEndian, &byteSize); err != nil {
 			cleanup()
-			return diskHeader{}, nil, err
+			return nil, err
 		}
 
 		sh := shapes.Make(dtypes.DType(dtypeRaw), dims...)
 		if uint64(sh.ByteSize()) != byteSize {
 			cleanup()
-			return diskHeader{}, nil, fmt.Errorf("tensor %q size mismatch: header=%d, shape=%d", key, byteSize, sh.ByteSize())
+			return nil, fmt.Errorf("tensor %q size mismatch: header=%d, shape=%d", key, byteSize, sh.ByteSize())
 		}
 		t := tensors.FromShape(sh)
 		var readErr error
@@ -198,19 +250,29 @@ func readCacheFile(path string) (diskHeader, kvcache.KVCacheTensors, error) {
 		}); err != nil {
 			t.FinalizeAll()
 			cleanup()
-			return diskHeader{}, nil, err
+			return nil, err
 		}
 		if readErr != nil {
 			t.FinalizeAll()
 			cleanup()
-			return diskHeader{}, nil, readErr
+			return nil, readErr
 		}
 		kv[key] = t
 	}
-	return hdr, kv, nil
+	return kv, nil
 }
 
-func writeHeader(w io.Writer, fingerprint string, tokens []int32, sliceable bool, numTensors int) error {
+func writeHeader(
+	w io.Writer,
+	fingerprint string,
+	tokens []int32,
+	sliceable bool,
+	numTensors int,
+	draftFingerprint string,
+	draftContextLen int,
+	draftSliceable bool,
+	numDraftTensors int,
+) error {
 	if _, err := io.WriteString(w, fileMagic); err != nil {
 		return err
 	}
@@ -238,6 +300,23 @@ func writeHeader(w io.Writer, fingerprint string, tokens []int32, sliceable bool
 			return err
 		}
 	}
+	// Version 2 draft metadata section.
+	if err := writeString(w, draftFingerprint); err != nil {
+		return err
+	}
+	if err := binary.Write(w, binary.LittleEndian, uint32(max(draftContextLen, 0))); err != nil {
+		return err
+	}
+	var dsl uint8
+	if draftSliceable {
+		dsl = 1
+	}
+	if err := binary.Write(w, binary.LittleEndian, dsl); err != nil {
+		return err
+	}
+	if err := binary.Write(w, binary.LittleEndian, uint32(max(numDraftTensors, 0))); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -253,7 +332,7 @@ func decodeHeader(r io.Reader) (diskHeader, error) {
 	if err := binary.Read(r, binary.LittleEndian, &ver); err != nil {
 		return diskHeader{}, err
 	}
-	if ver != fileVersion {
+	if ver != fileVersionV1 && ver != fileVersionV2 {
 		return diskHeader{}, fmt.Errorf("unsupported kvcache version %d", ver)
 	}
 	fp, err := readString(r)
@@ -279,13 +358,39 @@ func decodeHeader(r io.Reader) (diskHeader, error) {
 	if err := binary.Read(r, binary.LittleEndian, tokens); err != nil {
 		return diskHeader{}, err
 	}
-	return diskHeader{
+	hdr := diskHeader{
 		Fingerprint: fp,
 		NumTokens:   int(numTokens),
 		Sliceable:   sl != 0,
 		Tokens:      tokens,
 		NumTensors:  int(numTensors),
-	}, nil
+	}
+	if ver >= fileVersionV2 {
+		draftFp, err := readString(r)
+		if err != nil {
+			return diskHeader{}, err
+		}
+		var draftCtxLen uint32
+		if err := binary.Read(r, binary.LittleEndian, &draftCtxLen); err != nil {
+			return diskHeader{}, err
+		}
+		if draftCtxLen > 1<<24 {
+			return diskHeader{}, fmt.Errorf("unreasonable draft context len %d", draftCtxLen)
+		}
+		var dsl uint8
+		if err := binary.Read(r, binary.LittleEndian, &dsl); err != nil {
+			return diskHeader{}, err
+		}
+		var numDraftTensors uint32
+		if err := binary.Read(r, binary.LittleEndian, &numDraftTensors); err != nil {
+			return diskHeader{}, err
+		}
+		hdr.DraftFingerprint = draftFp
+		hdr.DraftContextLen = int(draftCtxLen)
+		hdr.DraftSliceable = dsl != 0
+		hdr.NumDraftTensors = int(numDraftTensors)
+	}
+	return hdr, nil
 }
 
 func writeString(w io.Writer, s string) error {

@@ -50,23 +50,26 @@ type LLMRunner struct {
 	store       *model.Store
 	hfModel     *transformer.Model
 	tokenizer   tokenizers.Tokenizer
-	kvCfg       *kvcache.KVCache
-	kvOnDevice  *kvcache.OnDeviceOps
-	gen         *generate.Generator
-	drafter     *dflash.Drafter
-	embedExec   *model.Exec
-	kvStore     *kvstore.Store
+	kvCfg           *kvcache.KVCache
+	kvOnDevice      *kvcache.OnDeviceOps
+	draftKVCfg      *kvcache.KVCache
+	draftKVOnDevice *kvcache.OnDeviceOps
+	gen             *generate.Generator
+	drafter         *dflash.Drafter
+	embedExec       *model.Exec
+	kvStore         *kvstore.Store
 
-	meta          registry.ModelMeta
-	modelCfg      *config.ModelConfig
-	template      ChatTemplate
-	rawTemplate   string
-	defaultSystem string
-	numCtx        int
-	kvFingerprint string
-	stopTokenIDs  []int
-	memoryBytes   int64
-	loadDuration  time.Duration
+	meta               registry.ModelMeta
+	modelCfg           *config.ModelConfig
+	template           ChatTemplate
+	rawTemplate        string
+	defaultSystem      string
+	numCtx             int
+	kvFingerprint      string
+	draftKVFingerprint string
+	stopTokenIDs       []int
+	memoryBytes        int64
+	loadDuration       time.Duration
 }
 
 func loadLLMRunner(
@@ -290,15 +293,31 @@ func loadLLMRunner(
 		maxDisk = *modelCfg.KVCacheMaxDisk
 	}
 	kvOnDevice := kvcache.NewOnDeviceOps(backend, kvCfg)
+	var (
+		draftKVCfg         *kvcache.KVCache
+		draftKVOnDevice    *kvcache.OnDeviceOps
+		draftKVFingerprint string
+	)
+	if drafter != nil {
+		draftKVCfg = drafter.KVCacheConfig()
+		draftKVOnDevice = kvcache.NewOnDeviceOps(backend, draftKVCfg)
+		dm := drafter.Model()
+		draftKVFingerprint = fmt.Sprintf("v1|draft=%s|dtype=%s|kvdtype=%s|blk=%d|sw=%d",
+			draftGGUF, dm.DType, draftKVCfg.EffectiveDType(dm.DType), dm.BlockSize, dm.SlidingWindow)
+	}
 	kvs, err := kvstore.New(kvstore.Options{
-		Dir:            kvDir,
-		BlockSize:      blockSize,
-		MaxVRAMBytes:   maxVRAM,
-		MaxMemoryBytes: maxMem,
-		MaxDiskBytes:   maxDisk,
-		OnDeviceOps:    kvOnDevice,
+		Dir:              kvDir,
+		BlockSize:        blockSize,
+		MaxVRAMBytes:     maxVRAM,
+		MaxMemoryBytes:   maxMem,
+		MaxDiskBytes:     maxDisk,
+		OnDeviceOps:      kvOnDevice,
+		DraftOnDeviceOps: draftKVOnDevice,
 	})
 	if err != nil {
+		if draftKVOnDevice != nil {
+			draftKVOnDevice.Finalize()
+		}
 		if kvOnDevice != nil {
 			kvOnDevice.Finalize()
 		}
@@ -333,26 +352,29 @@ func loadLLMRunner(
 	)
 
 	return &LLMRunner{
-		backend:       backend,
-		backendName:   backendName,
-		store:         store,
-		hfModel:       hfModel,
-		tokenizer:     tok,
-		kvCfg:         kvCfg,
-		kvOnDevice:    kvOnDevice,
-		gen:           gen,
-		drafter:       drafter,
-		kvStore:       kvs,
-		meta:          meta,
-		modelCfg:      modelCfg,
-		template:      chatTmpl,
-		rawTemplate:   rawTmpl,
-		defaultSystem: defaultSystem,
-		numCtx:        numCtx,
-		kvFingerprint: kvFingerprint,
-		stopTokenIDs:  stopTokenIDs,
-		memoryBytes:   totalWeightBytes,
-		loadDuration:  loadDur,
+		backend:            backend,
+		backendName:        backendName,
+		store:              store,
+		hfModel:            hfModel,
+		tokenizer:          tok,
+		kvCfg:              kvCfg,
+		kvOnDevice:         kvOnDevice,
+		draftKVCfg:         draftKVCfg,
+		draftKVOnDevice:    draftKVOnDevice,
+		gen:                gen,
+		drafter:            drafter,
+		kvStore:            kvs,
+		meta:               meta,
+		modelCfg:           modelCfg,
+		template:           chatTmpl,
+		rawTemplate:        rawTmpl,
+		defaultSystem:      defaultSystem,
+		numCtx:             numCtx,
+		kvFingerprint:      kvFingerprint,
+		draftKVFingerprint: draftKVFingerprint,
+		stopTokenIDs:       stopTokenIDs,
+		memoryBytes:        totalWeightBytes,
+		loadDuration:       loadDur,
 	}, nil
 }
 
@@ -446,6 +468,10 @@ func (r *LLMRunner) Close() {
 		r.kvStore.Close()
 		r.kvStore = nil
 	}
+	if r.draftKVOnDevice != nil {
+		r.draftKVOnDevice.Finalize()
+		r.draftKVOnDevice = nil
+	}
 	if r.kvOnDevice != nil {
 		r.kvOnDevice.Finalize()
 		r.kvOnDevice = nil
@@ -519,29 +545,50 @@ func (r *LLMRunner) runPrompt(
 		maxNew = *rtOpts.NumPredict
 	}
 
-	// Look up reusable prefix in three-tier KV-cache (VRAM → RAM → Disk).
+	// Look up reusable prefix in three-tier KV-cache (VRAM → RAM → Disk), including
+	// decoupled restoration of speculative DFlash/DFlash2 drafter KV-cache when compatible.
 	var (
-		initKV    kvcache.KVCacheTensors
-		initPos   int
-		hitTier   kvstore.HitTier
-		lookupErr error
+		initKV       kvcache.KVCacheTensors
+		initPos      int
+		initDraftKV  kvcache.KVCacheTensors
+		initDraftPos int
+		hitTier      kvstore.HitTier
+		lookupErr    error
 	)
 	targetSeqLen := effectiveCtx
 	if targetSeqLen > 4096 {
 		targetSeqLen = len(promptIDs) + 16
 	}
 	if r.kvStore != nil {
-		initKV, initPos, hitTier, lookupErr = r.kvStore.LookupForInference(r.kvCfg, r.kvFingerprint, promptIDs, targetSeqLen)
+		var draftReq *kvstore.DraftLookupRequest
+		if r.drafter != nil && r.draftKVCfg != nil {
+			draftReq = &kvstore.DraftLookupRequest{
+				KVCache:      r.draftKVCfg,
+				Fingerprint:  r.draftKVFingerprint,
+				TargetSeqLen: r.drafter.TargetSeqLen(targetSeqLen),
+				MaxGapTokens: r.drafter.BlockSize(),
+			}
+		}
+		var lookupRes kvstore.LookupResult
+		lookupRes, lookupErr = r.kvStore.LookupWithDraft(r.kvCfg, r.kvFingerprint, promptIDs, targetSeqLen, draftReq)
 		if lookupErr != nil {
 			slog.Warn("kvstore lookup error, falling back to full prefill", "error", lookupErr)
 			initKV = nil
 			initPos = 0
+			initDraftKV = nil
+			initDraftPos = 0
 			hitTier = kvstore.HitNone
 		} else {
+			initKV = lookupRes.TargetKV
+			initPos = lookupRes.PrefixLen
+			initDraftKV = lookupRes.DraftKV
+			initDraftPos = lookupRes.DraftContextLen
+			hitTier = lookupRes.Tier
 			slog.Debug("kvstore lookup",
 				"model", r.meta.Name,
 				"prompt_tokens", len(promptIDs),
 				"cached_prefix", initPos,
+				"cached_draft_prefix", initDraftPos,
 				"tier", hitTier,
 			)
 		}
@@ -550,11 +597,59 @@ func (r *LLMRunner) runPrompt(
 	decodeOpts := r.buildDecodeOptions(effectiveCtx, maxNew, rtOpts)
 	decodeOpts.InitialKVCache = initKV
 	decodeOpts.InitialPosition = initPos
+	decodeOpts.InitialDraftKVCache = initDraftKV
+	decodeOpts.InitialDraftPosition = initDraftPos
+
+	var (
+		capturedDraftKV  kvcache.KVCacheTensors
+		capturedDraftLen int
+	)
+	defer func() {
+		for _, t := range capturedDraftKV {
+			if t != nil {
+				t.FinalizeAll()
+			}
+		}
+	}()
 	if r.kvStore != nil {
-		// Transfer ownership of the final live on-device KV cache directly into Tier 1 (VRAM)
-		// without copying to host or blocking on disk I/O.
+		if r.drafter != nil && r.draftKVCfg != nil {
+			decodeOpts.OnFinalDraftKVCache = func(committedTokens []int32, draftKV kvcache.KVCacheTensors) bool {
+				for _, t := range capturedDraftKV {
+					if t != nil {
+						t.FinalizeAll()
+					}
+				}
+				capturedDraftKV = draftKV
+				capturedDraftLen = len(committedTokens)
+				return true
+			}
+		}
+		// Transfer ownership of the final live on-device KV caches (target + optional DFlash2 draft)
+		// directly into Tier 1 (VRAM) without copying to host or blocking on disk I/O.
 		decodeOpts.OnFinalKVCache = func(committedTokens []int32, kv kvcache.KVCacheTensors) bool {
-			return r.kvStore.PutOwnedOnDevice(r.kvCfg, r.kvFingerprint, committedTokens, kv)
+			draftKV := capturedDraftKV
+			draftLen := capturedDraftLen
+			capturedDraftKV = nil
+			capturedDraftLen = 0
+			var draftMeta *kvstore.DraftMeta
+			if r.drafter != nil && r.draftKVCfg != nil && len(draftKV) > 0 && draftLen > 0 {
+				draftMeta = &kvstore.DraftMeta{
+					KVCache:       r.draftKVCfg,
+					Fingerprint:   r.draftKVFingerprint,
+					ContextLen:    draftLen,
+					Sliceable:     r.drafter.IsSliceable(draftLen),
+					CompactSeqLen: r.drafter.CompactSeqLen(draftLen),
+				}
+			}
+			accepted := r.kvStore.PutOwnedOnDeviceWithDraft(r.kvCfg, r.kvFingerprint, committedTokens, kv, draftMeta, draftKV)
+			if !accepted {
+				for _, t := range draftKV {
+					if t != nil {
+						t.FinalizeAll()
+					}
+				}
+			}
+			return accepted
 		}
 		// Only enable mid-prefill chunking on long uncached prompts (> 2048 tokens) so short/medium
 		// prompts run in a single fast Const(0) FlashAttention pass without reading weights multiple times.

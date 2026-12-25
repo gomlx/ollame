@@ -1,7 +1,8 @@
 // Copyright 2026 The GoMLX Authors. SPDX-License-Identifier: Apache-2.0
 
 // Package kvstore implements a three-tier (on-device VRAM LRU → host RAM LRU → on-disk LRU)
-// prefix KV-cache for LLM inference.
+// prefix KV-cache for LLM inference, including optional decoupled caching of speculative
+// drafter KV-caches (such as DFlash / DFlash2).
 //
 // How prefix caching works:
 //   - Token sequences are hashed in chained blocks of BlockSize tokens (default 512) using
@@ -17,6 +18,10 @@
 //   - Lookup scans Tier 1 → Tier 2 → Tier 3, requires at least MinPrefixTokens matching tokens
 //     (default 64) to avoid tiny micro-hit overhead, and always leaves at least 1 trailing
 //     prompt token uncached so the final prefill pass produces fresh next-token logits.
+//   - Speculative drafter KV-caches (e.g. DFlash / DFlash2) are stored alongside target entries
+//     across all 3 tiers and restored independently: if a prefix rewind can slice the target
+//     KV-cache but cannot slice a wrapped sliding-window draft KV-cache, the target prefix cache
+//     is still restored while only the draft KV-cache is skipped (avoiding dropping target state).
 package kvstore
 
 import (
@@ -58,9 +63,42 @@ type Options struct {
 	MaxMemoryBytes int64
 	// MaxDiskBytes bounds total bytes stored in Dir for Tier 3 (Disk LRU; 0 disables disk).
 	MaxDiskBytes int64
-	// OnDeviceOps enables Tier 1 on-device compact/slice/pad/clone via compiled GoMLX graphs.
-	// If nil, Tier 1 is bypassed and entries go directly to Tier 2 (RAM) / Tier 3 (Disk).
+	// OnDeviceOps enables Tier 1 on-device compact/slice/pad/clone via compiled GoMLX graphs
+	// for target model KV-cache tensors. If nil, Tier 1 is bypassed and entries go directly
+	// to Tier 2 (RAM) / Tier 3 (Disk).
 	OnDeviceOps *kvcache.OnDeviceOps
+	// DraftOnDeviceOps optionally enables Tier 1 on-device compact/pad/clone for speculative
+	// drafter KV-cache tensors (such as DFlash / DFlash2).
+	DraftOnDeviceOps *kvcache.OnDeviceOps
+}
+
+// DraftMeta describes optional speculative drafter KV-cache metadata when storing an entry.
+type DraftMeta struct {
+	KVCache       *kvcache.KVCache
+	Fingerprint   string
+	ContextLen    int  // Number of leading target tokens covered by the draft KV snapshot.
+	Sliceable     bool // False once a sliding-window draft ring buffer has wrapped.
+	CompactSeqLen int  // Persistent sequence slots to keep on compacting (excluding ephemeral tail).
+}
+
+// DraftLookupRequest configures optional speculative drafter KV-cache restoration during Lookup.
+type DraftLookupRequest struct {
+	KVCache      *kvcache.KVCache
+	Fingerprint  string
+	TargetSeqLen int // Minimum KV tensor sequence length expected by the drafter on restore.
+	// MaxGapTokens, if > 0, allows rewinding a sliceable target prefix hit by up to MaxGapTokens
+	// (typically the drafter's BlockSize) so it aligns with the cached draftContextLen from the
+	// previous turn's final verify block, enabling exact draft reuse even after draft wrap.
+	MaxGapTokens int
+}
+
+// LookupResult holds target (and optional speculative drafter) KV-cache tensors returned on a hit.
+type LookupResult struct {
+	TargetKV        kvcache.KVCacheTensors
+	PrefixLen       int
+	Tier            HitTier
+	DraftKV         kvcache.KVCacheTensors
+	DraftContextLen int
 }
 
 // Stats summarizes current occupancy and hit/miss counters across all 3 tiers.
@@ -93,57 +131,76 @@ const (
 )
 
 type vramEntry struct {
-	key         string
-	fingerprint string
-	tokens      []int32
-	sliceable   bool
-	kv          kvcache.KVCacheTensors
-	bytes       int64
-	blockHashes []string
-	lastUsed    time.Time
+	key                string
+	fingerprint        string
+	tokens             []int32
+	sliceable          bool
+	kv                 kvcache.KVCacheTensors
+	draftCfg           *kvcache.KVCache
+	draftKV            kvcache.KVCacheTensors
+	draftFingerprint   string
+	draftContextLen    int
+	draftSliceable     bool
+	draftCompactSeqLen int
+	bytes              int64
+	blockHashes        []string
+	lastUsed           time.Time
 }
 
 type memEntry struct {
-	key         string
-	fingerprint string
-	tokens      []int32
-	sliceable   bool
-	kv          kvcache.KVCacheTensors
-	bytes       int64
-	blockHashes []string
-	lastUsed    time.Time
+	key              string
+	fingerprint      string
+	tokens           []int32
+	sliceable        bool
+	kv               kvcache.KVCacheTensors
+	draftKV          kvcache.KVCacheTensors
+	draftFingerprint string
+	draftContextLen  int
+	draftSliceable   bool
+	bytes            int64
+	blockHashes      []string
+	lastUsed         time.Time
 }
 
 type diskEntry struct {
-	key         string
-	path        string
-	fingerprint string
-	tokens      []int32
-	sliceable   bool
-	bytes       int64
-	blockHashes []string
-	lastUsed    time.Time
+	key              string
+	path             string
+	fingerprint      string
+	tokens           []int32
+	sliceable        bool
+	draftFingerprint string
+	draftContextLen  int
+	draftSliceable   bool
+	bytes            int64
+	blockHashes      []string
+	lastUsed         time.Time
 }
 
 type diskWriteJob struct {
-	key         string
-	fingerprint string
-	tokens      []int32
-	sliceable   bool
-	blockHashes []string
-	kv          kvcache.KVCacheTensors // owned host-backed tensors; finalized by writer goroutine
+	flushDone        chan struct{} // If non-nil, acts as a synchronous barrier for FlushDisk.
+	key              string
+	fingerprint      string
+	tokens           []int32
+	sliceable        bool
+	blockHashes      []string
+	kv               kvcache.KVCacheTensors // owned host-backed tensors; finalized by writer goroutine
+	draftFingerprint string
+	draftContextLen  int
+	draftSliceable   bool
+	draftKV          kvcache.KVCacheTensors // optional owned host-backed draft tensors
 }
 
 // Store is a goroutine-safe three-tier (VRAM → RAM → Disk) prefix KV-cache store.
 type Store struct {
-	mu              sync.Mutex
-	dir             string
-	blockSize       int
-	minPrefixTokens int
-	maxVRAMBytes    int64
-	maxMemoryBytes  int64
-	maxDiskBytes    int64
-	onDeviceOps     *kvcache.OnDeviceOps
+	mu               sync.Mutex
+	dir              string
+	blockSize        int
+	minPrefixTokens  int
+	maxVRAMBytes     int64
+	maxMemoryBytes   int64
+	maxDiskBytes     int64
+	onDeviceOps      *kvcache.OnDeviceOps
+	draftOnDeviceOps *kvcache.OnDeviceOps
 
 	// Tier 1: On-device VRAM (front = most recently used).
 	vramLRU     *list.List
@@ -187,22 +244,23 @@ func New(opts Options) (*Store, error) {
 		minPrefix = DefaultMinPrefixTokens
 	}
 	s := &Store{
-		dir:             opts.Dir,
-		blockSize:       blockSize,
-		minPrefixTokens: minPrefix,
-		maxVRAMBytes:    max(opts.MaxVRAMBytes, 0),
-		maxMemoryBytes:  max(opts.MaxMemoryBytes, 0),
-		maxDiskBytes:    max(opts.MaxDiskBytes, 0),
-		onDeviceOps:     opts.OnDeviceOps,
-		vramLRU:         list.New(),
-		vramByKey:       make(map[string]*list.Element),
-		vramByBlock:     make(map[string]map[string]struct{}),
-		memLRU:          list.New(),
-		memByKey:        make(map[string]*list.Element),
-		memByBlock:      make(map[string]map[string]struct{}),
-		diskLRU:         list.New(),
-		diskByKey:       make(map[string]*list.Element),
-		diskByBlock:     make(map[string]map[string]struct{}),
+		dir:              opts.Dir,
+		blockSize:        blockSize,
+		minPrefixTokens:  minPrefix,
+		maxVRAMBytes:     max(opts.MaxVRAMBytes, 0),
+		maxMemoryBytes:   max(opts.MaxMemoryBytes, 0),
+		maxDiskBytes:     max(opts.MaxDiskBytes, 0),
+		onDeviceOps:      opts.OnDeviceOps,
+		draftOnDeviceOps: opts.DraftOnDeviceOps,
+		vramLRU:          list.New(),
+		vramByKey:        make(map[string]*list.Element),
+		vramByBlock:      make(map[string]map[string]struct{}),
+		memLRU:           list.New(),
+		memByKey:         make(map[string]*list.Element),
+		memByBlock:       make(map[string]map[string]struct{}),
+		diskLRU:          list.New(),
+		diskByKey:        make(map[string]*list.Element),
+		diskByBlock:      make(map[string]map[string]struct{}),
 	}
 
 	if s.diskEnabled() {
@@ -247,19 +305,30 @@ func (s *Store) Close() {
 			if _, onDisk := s.diskByKey[e.key]; !onDisk {
 				// Snapshot to host for persistence across restarts before finalizing device buffers.
 				if hostKV, err := cloneHostMap(e.kv); err == nil {
-					toPersist = append(toPersist, diskWriteJob{
+					job := diskWriteJob{
 						key:         e.key,
 						fingerprint: e.fingerprint,
 						tokens:      e.tokens,
 						sliceable:   e.sliceable,
 						blockHashes: e.blockHashes,
 						kv:          hostKV,
-					})
+					}
+					if len(e.draftKV) > 0 && e.draftContextLen > 0 {
+						if hostDraft, dErr := cloneHostMap(e.draftKV); dErr == nil {
+							job.draftFingerprint = e.draftFingerprint
+							job.draftContextLen = e.draftContextLen
+							job.draftSliceable = e.draftSliceable
+							job.draftKV = hostDraft
+						}
+					}
+					toPersist = append(toPersist, job)
 				}
 			}
 		}
 		finalizeTensors(e.kv)
 		e.kv = nil
+		finalizeTensors(e.draftKV)
+		e.draftKV = nil
 	}
 	for s.memLRU.Len() > 0 {
 		s.removeMemElementLocked(s.memLRU.Front())
@@ -279,6 +348,7 @@ func (s *Store) Close() {
 	} else {
 		for _, job := range toPersist {
 			finalizeTensors(job.kv)
+			finalizeTensors(job.draftKV)
 		}
 	}
 }
@@ -311,24 +381,28 @@ func (s *Store) Clear() error {
 // Useful in tests and before shutdown.
 func (s *Store) FlushDisk() {
 	s.mu.Lock()
-	if s.diskCh == nil || s.diskClosed {
-		s.mu.Unlock()
+	ch := s.diskCh
+	closed := s.diskClosed
+	done := s.diskDone
+	s.mu.Unlock()
+
+	if ch == nil {
 		return
 	}
-	// Spin briefly until queue drains? Better: send a barrier via mutex?
-	// Even cleaner: empty-key sentinel waits synchronously via a done channel if needed,
-	// or since diskWriteJob is internal, use a small sync check.
-	s.mu.Unlock()
-	for {
-		s.mu.Lock()
-		n := len(s.diskCh)
-		closed := s.diskClosed
-		s.mu.Unlock()
-		if n == 0 || closed {
-			// Wait one short tick for the worker to finish any job already popped.
-			break
+	if closed {
+		if done != nil {
+			<-done
 		}
-		time.Sleep(2 * time.Millisecond)
+		return
+	}
+	barrier := make(chan struct{})
+	select {
+	case ch <- diskWriteJob{flushDone: barrier}:
+		select {
+		case <-barrier:
+		case <-done:
+		}
+	case <-done:
 	}
 }
 
@@ -355,14 +429,21 @@ func (s *Store) Stats() Stats {
 	}
 }
 
-// Put stores a checkpoint of borrowed kv tensors for tokens under fingerprint.
-//
-// When Tier 1 (VRAM + OnDeviceOps) is enabled, kv is compacted on-device via a small
-// GoMLX graph (zero GPU↔host transfer on insert!). Evicted Tier-1 entries are demoted
-// to Tier 2 (RAM) and asynchronously queued for Tier 3 (Disk).
-// When Tier 1 is disabled, kv is compacted to host RAM (Tier 2) and asynchronously queued
-// for Tier 3 (Disk).
+// Put stores a checkpoint of borrowed target kv tensors for tokens under fingerprint.
 func (s *Store) Put(kvCfg *kvcache.KVCache, fingerprint string, tokens []int32, kv kvcache.KVCacheTensors) error {
+	return s.PutWithDraft(kvCfg, fingerprint, tokens, kv, nil, nil)
+}
+
+// PutWithDraft stores a checkpoint of borrowed target kv tensors (and optional borrowed
+// speculative drafter kv tensors) for tokens under fingerprint.
+func (s *Store) PutWithDraft(
+	kvCfg *kvcache.KVCache,
+	fingerprint string,
+	tokens []int32,
+	kv kvcache.KVCacheTensors,
+	draftMeta *DraftMeta,
+	draftKV kvcache.KVCacheTensors,
+) error {
 	if kvCfg == nil || len(tokens) == 0 || len(kv) == 0 {
 		return nil
 	}
@@ -373,22 +454,47 @@ func (s *Store) Put(kvCfg *kvcache.KVCache, fingerprint string, tokens []int32, 
 	if s.vramEnabled() {
 		devCompacted, err := s.onDeviceOps.Compact(kv, len(tokens))
 		if err == nil {
-			s.insertVRAM(kvCfg, fingerprint, tokens, devCompacted)
+			var devDraft kvcache.KVCacheTensors
+			var storedDraftMeta *DraftMeta
+			if draftMeta != nil && draftMeta.KVCache != nil && len(draftKV) > 0 && draftMeta.ContextLen > 0 && draftMeta.CompactSeqLen > 0 {
+				var dErr error
+				if s.draftOnDeviceOps != nil {
+					devDraft, dErr = s.draftOnDeviceOps.Compact(draftKV, draftMeta.CompactSeqLen)
+				} else {
+					devDraft, dErr = draftMeta.KVCache.CompactTensors(draftKV, draftMeta.CompactSeqLen)
+				}
+				if dErr == nil {
+					storedDraftMeta = draftMeta
+				} else {
+					slog.Debug("draft KV compact failed on PutWithDraft; storing target KV only", "error", dErr)
+				}
+			}
+			s.insertVRAM(kvCfg, fingerprint, tokens, devCompacted, storedDraftMeta, devDraft)
 			return nil
 		}
 		slog.Debug("on-device KV compact failed, falling back to host tier", "error", err)
 	}
 
-	return s.putHost(kvCfg, fingerprint, tokens, kv)
+	return s.putHost(kvCfg, fingerprint, tokens, kv, draftMeta, draftKV)
 }
 
-// PutOwnedOnDevice takes ownership of live on-device kv tensors at the end of generation.
+// PutOwnedOnDevice takes ownership of live on-device target kv tensors at the end of generation.
 // It returns true if ownership was accepted (the caller must NOT finalize kv afterwards).
-//
-// When Tier 1 (VRAM + OnDeviceOps) is enabled, it compacts kv on-device (~60 µs DtoD),
-// immediately frees the oversized working buffer, and inserts the compact snapshot into
-// Tier 1 (demoting evicted LRU entries to Tier 2 RAM / async Tier 3 Disk).
 func (s *Store) PutOwnedOnDevice(kvCfg *kvcache.KVCache, fingerprint string, tokens []int32, kv kvcache.KVCacheTensors) bool {
+	return s.PutOwnedOnDeviceWithDraft(kvCfg, fingerprint, tokens, kv, nil, nil)
+}
+
+// PutOwnedOnDeviceWithDraft takes ownership of live on-device target kv tensors and optional
+// live on-device speculative drafter kv tensors at the end of generation.
+// It returns true if ownership of both maps was accepted (the caller must NOT finalize them).
+func (s *Store) PutOwnedOnDeviceWithDraft(
+	kvCfg *kvcache.KVCache,
+	fingerprint string,
+	tokens []int32,
+	kv kvcache.KVCacheTensors,
+	draftMeta *DraftMeta,
+	draftKV kvcache.KVCacheTensors,
+) bool {
 	if kvCfg == nil || len(tokens) == 0 || len(kv) == 0 {
 		return false
 	}
@@ -399,37 +505,72 @@ func (s *Store) PutOwnedOnDevice(kvCfg *kvcache.KVCache, fingerprint string, tok
 	if s.vramEnabled() {
 		devCompacted, err := s.onDeviceOps.Compact(kv, len(tokens))
 		if err == nil {
-			finalizeTensors(kv) // Immediately free oversized working VRAM buffer.
-			s.insertVRAM(kvCfg, fingerprint, tokens, devCompacted)
+			var devDraft kvcache.KVCacheTensors
+			var storedDraftMeta *DraftMeta
+			if draftMeta != nil && draftMeta.KVCache != nil && len(draftKV) > 0 && draftMeta.ContextLen > 0 && draftMeta.CompactSeqLen > 0 {
+				var dErr error
+				if s.draftOnDeviceOps != nil {
+					devDraft, dErr = s.draftOnDeviceOps.Compact(draftKV, draftMeta.CompactSeqLen)
+				} else {
+					devDraft, dErr = draftMeta.KVCache.CompactTensors(draftKV, draftMeta.CompactSeqLen)
+				}
+				if dErr == nil {
+					storedDraftMeta = draftMeta
+				} else {
+					slog.Debug("on-device draft KV compact failed; storing target KV only", "error", dErr)
+				}
+			}
+			finalizeTensors(kv)      // Immediately free oversized working target VRAM buffer.
+			finalizeTensors(draftKV) // Immediately free oversized working draft VRAM buffer.
+			s.insertVRAM(kvCfg, fingerprint, tokens, devCompacted, storedDraftMeta, devDraft)
 			return true
 		}
 		slog.Debug("on-device KV compact failed, falling back to host tier", "error", err)
 	}
 
-	if err := s.putHost(kvCfg, fingerprint, tokens, kv); err != nil {
+	if err := s.putHost(kvCfg, fingerprint, tokens, kv, draftMeta, draftKV); err != nil {
 		slog.Warn("kvstore host put failed", "error", err)
 	}
 	finalizeTensors(kv)
+	finalizeTensors(draftKV)
 	return true
 }
 
-func (s *Store) insertVRAM(kvCfg *kvcache.KVCache, fingerprint string, tokens []int32, devKV kvcache.KVCacheTensors) {
+func (s *Store) insertVRAM(
+	kvCfg *kvcache.KVCache,
+	fingerprint string,
+	tokens []int32,
+	devKV kvcache.KVCacheTensors,
+	draftMeta *DraftMeta,
+	devDraftKV kvcache.KVCacheTensors,
+) {
 	entryBytes := kvCfg.ByteSize(devKV)
-	sliceable := kvCfg.IsSliceable(len(tokens))
-	key, blocks := computeKeys(fingerprint, tokens, s.blockSize, sliceable)
-	tokCopy := slices.Clone(tokens)
+	ve := &vramEntry{
+		fingerprint: fingerprint,
+		tokens:      slices.Clone(tokens),
+		sliceable:   kvCfg.IsSliceable(len(tokens)),
+		kv:          devKV,
+	}
+	if draftMeta != nil && draftMeta.KVCache != nil && len(devDraftKV) > 0 && draftMeta.ContextLen > 0 {
+		entryBytes += draftMeta.KVCache.ByteSize(devDraftKV)
+		ve.draftCfg = draftMeta.KVCache
+		ve.draftKV = devDraftKV
+		ve.draftFingerprint = draftMeta.Fingerprint
+		ve.draftContextLen = draftMeta.ContextLen
+		ve.draftSliceable = draftMeta.Sliceable
+		ve.draftCompactSeqLen = draftMeta.CompactSeqLen
+	} else {
+		finalizeTensors(devDraftKV)
+	}
+
+	key, blocks := computeKeys(fingerprint, ve.tokens, s.blockSize, ve.sliceable)
+	ve.key = key
+	ve.blockHashes = blocks
+	ve.bytes = entryBytes
 
 	// If a single compacted entry exceeds MaxVRAMBytes, demote directly to Tier 2/3.
 	if entryBytes > s.maxVRAMBytes {
-		s.demoteVRAMToHost(kvCfg, &vramEntry{
-			key:         key,
-			fingerprint: fingerprint,
-			tokens:      tokCopy,
-			sliceable:   sliceable,
-			kv:          devKV,
-			bytes:       entryBytes,
-			blockHashes: blocks,
-		})
+		s.demoteVRAMToHost(kvCfg, ve)
 		return
 	}
 
@@ -442,16 +583,7 @@ func (s *Store) insertVRAM(kvCfg *kvcache.KVCache, fingerprint string, tokens []
 	for s.vramBytes+entryBytes > s.maxVRAMBytes && s.vramLRU.Len() > 0 {
 		evicted = append(evicted, s.detachVRAMElementLocked(s.vramLRU.Back()))
 	}
-	ve := &vramEntry{
-		key:         key,
-		fingerprint: fingerprint,
-		tokens:      tokCopy,
-		sliceable:   sliceable,
-		kv:          devKV,
-		bytes:       entryBytes,
-		blockHashes: blocks,
-		lastUsed:    time.Now(),
-	}
+	ve.lastUsed = time.Now()
 	el := s.vramLRU.PushFront(ve)
 	s.vramByKey[key] = el
 	addBlockIndex(s.vramByBlock, blocks, key)
@@ -468,6 +600,8 @@ func (s *Store) demoteVRAMToHost(kvCfg *kvcache.KVCache, ev *vramEntry) {
 	defer func() {
 		finalizeTensors(ev.kv)
 		ev.kv = nil
+		finalizeTensors(ev.draftKV)
+		ev.draftKV = nil
 	}()
 	if s.maxMemoryBytes <= 0 && !s.diskEnabled() {
 		return
@@ -477,17 +611,64 @@ func (s *Store) demoteVRAMToHost(kvCfg *kvcache.KVCache, ev *vramEntry) {
 		slog.Debug("demoting VRAM KV entry to host failed", "error", err)
 		return
 	}
-	s.insertHost(kvCfg, ev.fingerprint, ev.tokens, ev.sliceable, ev.key, ev.blockHashes, hostKV)
+	var hostDraft kvcache.KVCacheTensors
+	var draftFp string
+	var draftCtxLen int
+	var draftSliceable bool
+	if len(ev.draftKV) > 0 && ev.draftCfg != nil && ev.draftContextLen > 0 {
+		compactLen := ev.draftCompactSeqLen
+		if compactLen <= 0 {
+			compactLen = ev.draftContextLen
+		}
+		if dHost, dErr := ev.draftCfg.CompactTensors(ev.draftKV, compactLen); dErr == nil {
+			hostDraft = dHost
+			draftFp = ev.draftFingerprint
+			draftCtxLen = ev.draftContextLen
+			draftSliceable = ev.draftSliceable
+		} else {
+			slog.Debug("demoting VRAM draft KV to host failed; preserving target KV", "error", dErr)
+		}
+	}
+	s.insertHost(
+		kvCfg, ev.fingerprint, ev.tokens, ev.sliceable, ev.key, ev.blockHashes, hostKV,
+		ev.draftCfg, draftFp, draftCtxLen, draftSliceable, hostDraft,
+	)
 }
 
-func (s *Store) putHost(kvCfg *kvcache.KVCache, fingerprint string, tokens []int32, kv kvcache.KVCacheTensors) error {
+func (s *Store) putHost(
+	kvCfg *kvcache.KVCache,
+	fingerprint string,
+	tokens []int32,
+	kv kvcache.KVCacheTensors,
+	draftMeta *DraftMeta,
+	draftKV kvcache.KVCacheTensors,
+) error {
 	compacted, err := kvCfg.CompactTensors(kv, len(tokens))
 	if err != nil {
 		return err
 	}
+	var compactedDraft kvcache.KVCacheTensors
+	var draftCfg *kvcache.KVCache
+	var draftFp string
+	var draftCtxLen int
+	var draftSliceable bool
+	if draftMeta != nil && draftMeta.KVCache != nil && len(draftKV) > 0 && draftMeta.ContextLen > 0 && draftMeta.CompactSeqLen > 0 {
+		if dHost, dErr := draftMeta.KVCache.CompactTensors(draftKV, draftMeta.CompactSeqLen); dErr == nil {
+			compactedDraft = dHost
+			draftCfg = draftMeta.KVCache
+			draftFp = draftMeta.Fingerprint
+			draftCtxLen = draftMeta.ContextLen
+			draftSliceable = draftMeta.Sliceable
+		} else {
+			slog.Debug("compacting host draft KV failed; storing target KV only", "error", dErr)
+		}
+	}
 	sliceable := kvCfg.IsSliceable(len(tokens))
 	key, blocks := computeKeys(fingerprint, tokens, s.blockSize, sliceable)
-	s.insertHost(kvCfg, fingerprint, slices.Clone(tokens), sliceable, key, blocks, compacted)
+	s.insertHost(
+		kvCfg, fingerprint, slices.Clone(tokens), sliceable, key, blocks, compacted,
+		draftCfg, draftFp, draftCtxLen, draftSliceable, compactedDraft,
+	)
 	return nil
 }
 
@@ -499,8 +680,16 @@ func (s *Store) insertHost(
 	key string,
 	blocks []string,
 	compacted kvcache.KVCacheTensors,
+	draftCfg *kvcache.KVCache,
+	draftFp string,
+	draftCtxLen int,
+	draftSliceable bool,
+	compactedDraft kvcache.KVCacheTensors,
 ) {
 	entryBytes := kvCfg.ByteSize(compacted)
+	if len(compactedDraft) > 0 && draftCfg != nil {
+		entryBytes += draftCfg.ByteSize(compactedDraft)
+	}
 	now := time.Now()
 
 	var diskJob *diskWriteJob
@@ -515,14 +704,18 @@ func (s *Store) insertHost(
 			s.removeMemElementLocked(s.memLRU.Back())
 		}
 		me := &memEntry{
-			key:         key,
-			fingerprint: fingerprint,
-			tokens:      tokens,
-			sliceable:   sliceable,
-			kv:          compacted,
-			bytes:       entryBytes,
-			blockHashes: blocks,
-			lastUsed:    now,
+			key:              key,
+			fingerprint:      fingerprint,
+			tokens:           tokens,
+			sliceable:        sliceable,
+			kv:               compacted,
+			draftKV:          compactedDraft,
+			draftFingerprint: draftFp,
+			draftContextLen:  draftCtxLen,
+			draftSliceable:   draftSliceable,
+			bytes:            entryBytes,
+			blockHashes:      blocks,
+			lastUsed:         now,
 		}
 		el := s.memLRU.PushFront(me)
 		s.memByKey[key] = el
@@ -537,19 +730,26 @@ func (s *Store) insertHost(
 			existingEl.Value.(*diskEntry).lastUsed = now
 		} else {
 			var jobKV kvcache.KVCacheTensors
+			var jobDraftKV kvcache.KVCacheTensors
 			if storedInMem {
 				// Clone host tensors for async writer so RAM eviction can't race with disk write.
 				var err error
 				jobKV, err = cloneHostMap(compacted)
 				if err != nil {
 					jobKV = nil
+				} else if len(compactedDraft) > 0 {
+					if dClone, dErr := cloneHostMap(compactedDraft); dErr == nil {
+						jobDraftKV = dClone
+					}
 				}
 			} else {
 				jobKV = compacted
 				compacted = nil
+				jobDraftKV = compactedDraft
+				compactedDraft = nil
 			}
 			if jobKV != nil {
-				diskJob = &diskWriteJob{
+				job := diskWriteJob{
 					key:         key,
 					fingerprint: fingerprint,
 					tokens:      slices.Clone(tokens),
@@ -557,13 +757,21 @@ func (s *Store) insertHost(
 					blockHashes: slices.Clone(blocks),
 					kv:          jobKV,
 				}
+				if len(jobDraftKV) > 0 && draftCtxLen > 0 {
+					job.draftFingerprint = draftFp
+					job.draftContextLen = draftCtxLen
+					job.draftSliceable = draftSliceable
+					job.draftKV = jobDraftKV
+				}
+				diskJob = &job
 			}
 		}
 	}
 	s.mu.Unlock()
 
-	if !storedInMem && compacted != nil {
+	if !storedInMem {
 		finalizeTensors(compacted)
+		finalizeTensors(compactedDraft)
 	}
 	if diskJob != nil {
 		s.enqueueDiskWrite(*diskJob)
@@ -577,6 +785,7 @@ func (s *Store) enqueueDiskWrite(job diskWriteJob) {
 	s.mu.Unlock()
 	if closed || ch == nil {
 		finalizeTensors(job.kv)
+		finalizeTensors(job.draftKV)
 		return
 	}
 	select {
@@ -584,21 +793,39 @@ func (s *Store) enqueueDiskWrite(job diskWriteJob) {
 	default:
 		// Disk write queue saturated; drop write rather than blocking inference.
 		finalizeTensors(job.kv)
+		finalizeTensors(job.draftKV)
 	}
 }
 
 func (s *Store) diskWriterLoop() {
 	defer close(s.diskDone)
 	for job := range s.diskCh {
+		if job.flushDone != nil {
+			close(job.flushDone)
+			continue
+		}
 		s.processDiskWrite(job)
 	}
 }
 
 func (s *Store) processDiskWrite(job diskWriteJob) {
-	defer finalizeTensors(job.kv)
+	defer func() {
+		finalizeTensors(job.kv)
+		finalizeTensors(job.draftKV)
+	}()
+
+	var draftPayload *diskDraftPayload
+	if len(job.draftKV) > 0 && job.draftContextLen > 0 {
+		draftPayload = &diskDraftPayload{
+			fingerprint: job.draftFingerprint,
+			contextLen:  job.draftContextLen,
+			sliceable:   job.draftSliceable,
+			kv:          job.draftKV,
+		}
+	}
 
 	path := filepath.Join(s.dir, job.key+".kvcache")
-	fileSize, err := writeCacheFile(path, job.fingerprint, job.tokens, job.sliceable, job.kv)
+	fileSize, err := writeCacheFile(path, job.fingerprint, job.tokens, job.sliceable, job.kv, draftPayload)
 	if err != nil {
 		slog.Debug("async kvcache disk write failed", "key", job.key, "error", err)
 		return
@@ -616,14 +843,17 @@ func (s *Store) processDiskWrite(job diskWriteJob) {
 		s.removeDiskElementLocked(s.diskLRU.Back(), true)
 	}
 	de := &diskEntry{
-		key:         job.key,
-		path:        path,
-		fingerprint: job.fingerprint,
-		tokens:      job.tokens,
-		sliceable:   job.sliceable,
-		bytes:       fileSize,
-		blockHashes: job.blockHashes,
-		lastUsed:    now,
+		key:              job.key,
+		path:             path,
+		fingerprint:      job.fingerprint,
+		tokens:           job.tokens,
+		sliceable:        job.sliceable,
+		draftFingerprint: job.draftFingerprint,
+		draftContextLen:  job.draftContextLen,
+		draftSliceable:   job.draftSliceable,
+		bytes:            fileSize,
+		blockHashes:      job.blockHashes,
+		lastUsed:         now,
 	}
 	el := s.diskLRU.PushFront(de)
 	s.diskByKey[job.key] = el
@@ -653,9 +883,31 @@ func (s *Store) LookupForInference(
 	prompt []int32,
 	targetSeqLen int,
 ) (kv kvcache.KVCacheTensors, prefixLen int, tier HitTier, err error) {
+	res, err := s.LookupWithDraft(kvCfg, fingerprint, prompt, targetSeqLen, nil)
+	if err != nil {
+		return nil, 0, HitNone, err
+	}
+	return res.TargetKV, res.PrefixLen, res.Tier, nil
+}
+
+// LookupWithDraft finds the longest reusable prefix KV-cache for prompt under fingerprint
+// and, when draftReq is non-nil, independently attempts to restore the matching speculative
+// drafter KV-cache from the matched entry across Tier 1 (VRAM) → Tier 2 (RAM) → Tier 3 (Disk).
+//
+// Target and draft restoration are decoupled: if a prefix rewind can slice the target KV-cache
+// but cannot rewind a wrapped sliding-window draft KV-cache (e.g., prefixLen < draftContextLen
+// with draftSliceable == false), LookupWithDraft still returns the valid TargetKV and simply
+// leaves DraftKV nil so only the drafter resets.
+func (s *Store) LookupWithDraft(
+	kvCfg *kvcache.KVCache,
+	fingerprint string,
+	prompt []int32,
+	targetSeqLen int,
+	draftReq *DraftLookupRequest,
+) (LookupResult, error) {
 	maxPrefix := len(prompt) - 1
 	if kvCfg == nil || maxPrefix < s.minPrefixTokens {
-		return nil, 0, HitNone, nil
+		return LookupResult{}, nil
 	}
 
 	promptBlocks := BlockHashes(fingerprint, prompt[:maxPrefix], s.blockSize)
@@ -734,7 +986,23 @@ func (s *Store) LookupForInference(
 
 	if best.prefixLen < s.minPrefixTokens {
 		s.misses++
-		return nil, 0, HitNone, nil
+		return LookupResult{}, nil
+	}
+
+	// Align a sliceable target prefix hit back to draftContextLen when it falls within the
+	// tiny trailing gap (<= MaxGapTokens, e.g. BlockSize) left by the previous turn's final
+	// verified block. This allows exact draft restoration even after the draft sliding window wraps.
+	alignPrefixForDraft := func(prefix int, targetSliceable bool, draftFp string, draftCtxLen int) int {
+		if draftReq == nil || draftReq.MaxGapTokens <= 0 || !targetSliceable {
+			return prefix
+		}
+		if draftCtxLen < s.minPrefixTokens || draftFp != draftReq.Fingerprint {
+			return prefix
+		}
+		if prefix > draftCtxLen && prefix-draftCtxLen <= draftReq.MaxGapTokens {
+			return draftCtxLen
+		}
+		return prefix
 	}
 
 	now := time.Now()
@@ -746,23 +1014,36 @@ func (s *Store) LookupForInference(
 		s.vramLRU.MoveToFront(el)
 		e.lastUsed = now
 
+		prefixLen := alignPrefixForDraft(best.prefixLen, e.sliceable, e.draftFingerprint, e.draftContextLen)
+
 		var out kvcache.KVCacheTensors
+		var err error
 		if s.onDeviceOps != nil {
 			if targetSeqLen > 0 {
-				out, err = s.onDeviceOps.SliceAndPadForInference(e.kv, len(e.tokens), best.prefixLen, targetSeqLen)
+				out, err = s.onDeviceOps.SliceAndPadForInference(e.kv, len(e.tokens), prefixLen, targetSeqLen)
 			} else {
-				out, err = s.onDeviceOps.Slice(e.kv, len(e.tokens), best.prefixLen)
+				out, err = s.onDeviceOps.Slice(e.kv, len(e.tokens), prefixLen)
 			}
-		} else if best.prefixLen == len(e.tokens) {
+		} else if prefixLen == len(e.tokens) {
 			out, err = kvCfg.CloneTensors(e.kv)
 		} else {
-			out, err = kvCfg.SliceTensors(e.kv, len(e.tokens), best.prefixLen)
+			out, err = kvCfg.SliceTensors(e.kv, len(e.tokens), prefixLen)
 		}
 		if err != nil {
-			return nil, 0, HitNone, err
+			return LookupResult{}, err
 		}
+
+		draftOut, draftCtxLen := s.prepareDraftForInference(
+			draftReq, e.draftKV, e.draftFingerprint, e.draftContextLen, e.draftSliceable, prefixLen,
+		)
 		s.vramHits++
-		return out, best.prefixLen, HitVRAM, nil
+		return LookupResult{
+			TargetKV:        out,
+			PrefixLen:       prefixLen,
+			Tier:            HitVRAM,
+			DraftKV:         draftOut,
+			DraftContextLen: draftCtxLen,
+		}, nil
 	}
 
 	// Tier 2: Host RAM hit.
@@ -772,61 +1053,88 @@ func (s *Store) LookupForInference(
 		s.memLRU.MoveToFront(el)
 		e.lastUsed = now
 
+		prefixLen := alignPrefixForDraft(best.prefixLen, e.sliceable, e.draftFingerprint, e.draftContextLen)
+
 		var out kvcache.KVCacheTensors
+		var err error
 		if s.onDeviceOps != nil && targetSeqLen > 0 {
-			out, err = s.onDeviceOps.SliceAndPadForInference(e.kv, len(e.tokens), best.prefixLen, targetSeqLen)
-		} else if best.prefixLen == len(e.tokens) {
+			out, err = s.onDeviceOps.SliceAndPadForInference(e.kv, len(e.tokens), prefixLen, targetSeqLen)
+		} else if prefixLen == len(e.tokens) {
 			out, err = kvCfg.CloneTensors(e.kv)
 		} else {
-			out, err = kvCfg.SliceTensors(e.kv, len(e.tokens), best.prefixLen)
+			out, err = kvCfg.SliceTensors(e.kv, len(e.tokens), prefixLen)
 		}
 		if err != nil {
-			return nil, 0, HitNone, err
+			return LookupResult{}, err
 		}
+
+		draftOut, draftCtxLen := s.prepareDraftForInference(
+			draftReq, e.draftKV, e.draftFingerprint, e.draftContextLen, e.draftSliceable, prefixLen,
+		)
 		s.memHits++
-		return out, best.prefixLen, HitMemory, nil
+		return LookupResult{
+			TargetKV:        out,
+			PrefixLen:       prefixLen,
+			Tier:            HitMemory,
+			DraftKV:         draftOut,
+			DraftContextLen: draftCtxLen,
+		}, nil
 	}
 
 	// Tier 3: Disk hit.
 	el := s.diskByKey[best.key]
 	de := el.Value.(*diskEntry)
-	hdr, loadedKV, err := readCacheFile(de.path)
+	hdr, loadedKV, loadedDraftKV, err := readCacheFile(de.path)
 	if err != nil {
 		s.removeDiskElementLocked(el, true)
 		s.misses++
-		return nil, 0, HitNone, nil
+		return LookupResult{}, nil
 	}
 	s.diskLRU.MoveToFront(el)
 	de.lastUsed = now
 
+	prefixLen := alignPrefixForDraft(best.prefixLen, hdr.Sliceable, hdr.DraftFingerprint, hdr.DraftContextLen)
+
 	var out kvcache.KVCacheTensors
 	if s.onDeviceOps != nil && targetSeqLen > 0 {
-		out, err = s.onDeviceOps.SliceAndPadForInference(loadedKV, hdr.NumTokens, best.prefixLen, targetSeqLen)
-	} else if best.prefixLen == hdr.NumTokens {
+		out, err = s.onDeviceOps.SliceAndPadForInference(loadedKV, hdr.NumTokens, prefixLen, targetSeqLen)
+	} else if prefixLen == hdr.NumTokens {
 		out, err = kvCfg.CloneTensors(loadedKV)
 	} else {
-		out, err = kvCfg.SliceTensors(loadedKV, hdr.NumTokens, best.prefixLen)
+		out, err = kvCfg.SliceTensors(loadedKV, hdr.NumTokens, prefixLen)
 	}
 	if err != nil {
 		finalizeTensors(loadedKV)
-		return nil, 0, HitNone, err
+		finalizeTensors(loadedDraftKV)
+		return LookupResult{}, err
 	}
 
-	// Promote loaded full entry into Tier 2 (RAM) if it fits.
+	draftOut, draftCtxLen := s.prepareDraftForInference(
+		draftReq, loadedDraftKV, hdr.DraftFingerprint, hdr.DraftContextLen, hdr.DraftSliceable, prefixLen,
+	)
+
+	// Promote loaded full entry (target + draft) into Tier 2 (RAM) if it fits.
 	loadedBytes := kvCfg.ByteSize(loadedKV)
+	if len(loadedDraftKV) > 0 {
+		loadedBytes += tensorMapByteSize(loadedDraftKV)
+	}
 	if s.maxMemoryBytes > 0 && loadedBytes <= s.maxMemoryBytes {
 		for s.memBytes+loadedBytes > s.maxMemoryBytes && s.memLRU.Len() > 0 {
 			s.removeMemElementLocked(s.memLRU.Back())
 		}
 		me := &memEntry{
-			key:         de.key,
-			fingerprint: de.fingerprint,
-			tokens:      slices.Clone(de.tokens),
-			sliceable:   de.sliceable,
-			kv:          loadedKV,
-			bytes:       loadedBytes,
-			blockHashes: slices.Clone(de.blockHashes),
-			lastUsed:    now,
+			key:              de.key,
+			fingerprint:      de.fingerprint,
+			tokens:           slices.Clone(de.tokens),
+			sliceable:        de.sliceable,
+			kv:               loadedKV,
+			draftKV:          loadedDraftKV,
+			draftFingerprint: hdr.DraftFingerprint,
+			draftContextLen:  hdr.DraftContextLen,
+			draftSliceable:   hdr.DraftSliceable,
+			bytes:            loadedBytes,
+			blockHashes:      slices.Clone(de.blockHashes),
+			lastUsed:         now,
 		}
 		mel := s.memLRU.PushFront(me)
 		s.memByKey[de.key] = mel
@@ -834,10 +1142,85 @@ func (s *Store) LookupForInference(
 		s.memBytes += loadedBytes
 	} else {
 		finalizeTensors(loadedKV)
+		finalizeTensors(loadedDraftKV)
 	}
 
 	s.diskHits++
-	return out, best.prefixLen, HitDisk, nil
+	return LookupResult{
+		TargetKV:        out,
+		PrefixLen:       prefixLen,
+		Tier:            HitDisk,
+		DraftKV:         draftOut,
+		DraftContextLen: draftCtxLen,
+	}, nil
+}
+
+// prepareDraftForInference independently validates and prepares a stored draft KV-cache snapshot
+// for inference at prefixLen. Any incompatibility, non-sliceable sliding-window rewind, or
+// preparation error returns (nil, 0) without ever failing or discarding the target prefix KV-cache.
+func (s *Store) prepareDraftForInference(
+	draftReq *DraftLookupRequest,
+	storedDraftKV kvcache.KVCacheTensors,
+	storedDraftFp string,
+	storedDraftCtxLen int,
+	storedDraftSliceable bool,
+	prefixLen int,
+) (kvcache.KVCacheTensors, int) {
+	if draftReq == nil || draftReq.KVCache == nil || len(storedDraftKV) == 0 || storedDraftCtxLen <= 0 {
+		return nil, 0
+	}
+	if storedDraftFp != draftReq.Fingerprint {
+		return nil, 0
+	}
+
+	exactMatch := prefixLen == storedDraftCtxLen
+	canRewind := storedDraftSliceable && prefixLen > 0 && prefixLen < storedDraftCtxLen
+	if !exactMatch && !canRewind {
+		slog.Debug("skipping draft KV restore (rewind past non-sliceable draft sliding window); preserving target prefix cache",
+			"prefix_len", prefixLen,
+			"draft_context_len", storedDraftCtxLen,
+			"draft_sliceable", storedDraftSliceable,
+		)
+		return nil, 0
+	}
+
+	if s.draftOnDeviceOps != nil && draftReq.TargetSeqLen > 0 {
+		out, err := s.draftOnDeviceOps.PrepareForInference(storedDraftKV, draftReq.TargetSeqLen)
+		if err != nil {
+			slog.Warn("on-device draft KV prepare failed; preserving target prefix cache", "error", err)
+			return nil, 0
+		}
+		return out, prefixLen
+	}
+
+	var out kvcache.KVCacheTensors
+	var err error
+	if canRewind {
+		// storedDraftSliceable was verified above, so slots [0..prefixLen) are linear and lossless.
+		out, err = draftReq.KVCache.CompactTensors(storedDraftKV, prefixLen)
+	} else {
+		out, err = draftReq.KVCache.CloneTensors(storedDraftKV)
+	}
+	if err != nil {
+		slog.Warn("host draft KV prepare failed; preserving target prefix cache", "error", err)
+		return nil, 0
+	}
+
+	if draftReq.TargetSeqLen > 0 {
+		padded, padErr := draftReq.KVCache.PadTensors(out, draftReq.TargetSeqLen)
+		if padErr != nil {
+			finalizeTensors(out)
+			slog.Warn("host draft KV pad failed; preserving target prefix cache", "error", padErr)
+			return nil, 0
+		}
+		for k, oldT := range out {
+			if newT, ok := padded[k]; ok && newT != oldT {
+				oldT.FinalizeAll()
+			}
+		}
+		out = padded
+	}
+	return out, prefixLen
 }
 
 // BlockHashes returns the chained SHA-256 prefix hashes at boundaries 0, N, 2N, ... <= len(tokens).
@@ -934,14 +1317,17 @@ func (s *Store) scanDisk() error {
 		key, blocks := computeKeys(hdr.Fingerprint, hdr.Tokens, s.blockSize, hdr.Sliceable)
 		found = append(found, scanned{
 			entry: &diskEntry{
-				key:         key,
-				path:        fullPath,
-				fingerprint: hdr.Fingerprint,
-				tokens:      hdr.Tokens,
-				sliceable:   hdr.Sliceable,
-				bytes:       info.Size(),
-				blockHashes: blocks,
-				lastUsed:    info.ModTime(),
+				key:              key,
+				path:             fullPath,
+				fingerprint:      hdr.Fingerprint,
+				tokens:           hdr.Tokens,
+				sliceable:        hdr.Sliceable,
+				draftFingerprint: hdr.DraftFingerprint,
+				draftContextLen:  hdr.DraftContextLen,
+				draftSliceable:   hdr.DraftSliceable,
+				bytes:            info.Size(),
+				blockHashes:      blocks,
+				lastUsed:         info.ModTime(),
 			},
 			modTime: info.ModTime(),
 		})
@@ -988,6 +1374,8 @@ func (s *Store) removeVRAMElementLocked(el *list.Element) {
 	if e := s.detachVRAMElementLocked(el); e != nil {
 		finalizeTensors(e.kv)
 		e.kv = nil
+		finalizeTensors(e.draftKV)
+		e.draftKV = nil
 	}
 }
 
@@ -1001,6 +1389,8 @@ func (s *Store) removeMemElementLocked(el *list.Element) {
 	s.memBytes -= e.bytes
 	finalizeTensors(e.kv)
 	e.kv = nil
+	finalizeTensors(e.draftKV)
+	e.draftKV = nil
 }
 
 func (s *Store) removeDiskElementLocked(el *list.Element, deleteFile bool) {
@@ -1052,6 +1442,16 @@ func cloneHostMap(src kvcache.KVCacheTensors) (kvcache.KVCacheTensors, error) {
 		out[k] = cloned
 	}
 	return out, nil
+}
+
+func tensorMapByteSize(kv kvcache.KVCacheTensors) int64 {
+	var total int64
+	for _, t := range kv {
+		if t != nil {
+			total += t.Shape().ByteSize()
+		}
+	}
+	return total
 }
 
 func finalizeTensors(kv kvcache.KVCacheTensors) {

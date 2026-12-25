@@ -5,6 +5,9 @@ All notable changes to **Ollame** (`github.com/gomlx/ollame`) are documented in 
 ## Unreleased
 
 - 2026-12-25:
+  - `internal/kvstore`, `internal/engine`:
+    - Extended all three prefix KV-cache tiers (**Tier 1 VRAM → Tier 2 Host RAM → Tier 3 Async Disk**, `.kvcache` v2 format with backward-compatible v1 reader) to persist and restore speculative DFlash/DFlash2 drafter KV-caches (`PutWithDraft`, `PutOwnedOnDeviceWithDraft`, `LookupWithDraft`, `DraftOnDeviceOps`, `DraftMeta`, `DraftLookupRequest`).
+    - Kept target and draft KV-cache restoration decoupled (preventing `ollama/ollama#20517`): when a prefix rewind slices the target KV-cache past a wrapped sliding-window draft cache, the target prefix cache is preserved and only the draft cache resets; multi-turn continuations align across the small trailing verify block (`<= BlockSize`) so both target and draft restore cleanly even post-wrap. Added 3-tier, rewind, mismatch, and v1 compatibility unit tests in `kvstore_test.go`.
   - `docs/benchmarks/`:
     - Added CPU GSM8K (`--limit 20`) benchmark reports comparing Ollama (`ollama-cpu.md`) vs. Ollame pure-Go `go` backend (`ollame-cpu.md`, built with `GOEXPERIMENT=simd`) on AMD Ryzen 9 9950X3D across `qwen3.5:4b`, `gemma4:e2b-it-bf16`, and `muse-glimmer-1.5:30b`.
   - `internal/engine`:
