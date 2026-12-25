@@ -5,6 +5,8 @@ All notable changes to **Ollame** (`github.com/gomlx/ollame`) are documented in 
 ## Unreleased
 
 - 2026-12-25:
+  - `docs/benchmarks/`:
+    - Added CPU GSM8K (`--limit 20`) benchmark reports comparing Ollama (`ollama-cpu.md`) vs. Ollame pure-Go `go` backend (`ollame-cpu.md`, built with `GOEXPERIMENT=simd`) on AMD Ryzen 9 9950X3D across `qwen3.5:4b`, `gemma4:e2b-it-bf16`, and `muse-glimmer-1.5:30b`.
   - `internal/engine`:
     - Fixed `LLMRunner.encodePrompt` for `raw=true` completions on models whose `tokenizer.json` `TemplateProcessing` does not automatically insert BOS (such as `google/gemma-4-E2B-it`): prepends `template.BOSPrefix`'s token ID when missing from `ids[0]`, without duplicating BOS when already present. Added `TestEncodePromptRawPrependsMissingBOS` in `template_test.go`.
 

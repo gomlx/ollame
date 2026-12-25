@@ -99,3 +99,13 @@ For models that emit `<think>...</think>` blocks (such as Qwen3.5) or thought ch
 ## Speculative Decoding (DFlash / DFlash2)
 
 When a HuggingFace repo contains a companion `dflash*.gguf` draft model (like `meta-models/Muse-Glimmer-1.5-30B-GGUF` if present) and `draft = auto` (the default), Ollame automatically loads the DFlash2 drafter and attaches it to `generate.Generator.WithDrafter(...)` using shared donated weights (`store.WithKeepUnusedOnDonate(true)`). Users can disable drafting via `draft = none` in `server.conf`/`<model>.conf` or per-request via `options.draft_num_predict = 0`.
+
+### Caching DFlash2 State Across Prefix KV-Cache Tiers (and Sliding-Window Rewind Safety)
+
+Currently, `generate.Generator` calls `gen.Drafter.Reset()` at the start of every request even when `opts.InitialKVCache` restores a cached target prefix. As a result, on a prefix cache hit the DFlash2 drafter starts with an empty context (`d.kvCacheTensors`) and only sees target hidden states for the uncached suffix, degrading acceptance rate (observed on `Muse-Glimmer-1.5-30B`: decode dropped from 17.9 → 10.2 tok/s on a full-prompt cache hit).
+
+When extending all three `kvstore` tiers (VRAM → RAM → Disk) to also persist the DFlash2 drafter's compact `kvCacheTensors` alongside the target KV-cache, **keep target and draft restoration decoupled** (avoiding the failure mode in `ollama/ollama#20517`):
+
+- DFlash2 draft models can use a smaller sliding window (e.g., 2,048 tokens) that wraps independently of the target model's full-attention KV-cache.
+- On a prefix rewind (e.g., slicing a 3,000-token cached conversation back by 10 tokens), the target KV-cache is still sliceable to `initPos`, while the wrapped draft KV-cache is **not** sliceable.
+- **Never discard the target prefix KV-cache when the draft cache cannot be restored or sliced**: restore both when the draft cache is valid/sliceable at `initPos` (or matches without rewind), and fall back to keeping the restored target KV-cache while resetting only the draft KV-cache whenever the draft sliding window cannot be rewound cleanly.
