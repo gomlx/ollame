@@ -7,7 +7,7 @@ require (
 	github.com/gomlx/compute-cuda v0.1.11-0.20261225115922-d068b3712776
 	github.com/gomlx/go-darwinml v0.1.24-0.20261225115930-2f51ecb9bc89
 	github.com/gomlx/go-huggingface v0.4.54-0.20261225120044-b885b5675710
-	github.com/gomlx/gomlx v0.28.53-0.20261225120021-0cef55d52753
+	github.com/gomlx/gomlx v0.28.53-0.20261225134105-71983a9ad148
 )
 
 require (
