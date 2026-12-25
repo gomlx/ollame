@@ -3,8 +3,11 @@
 package engine
 
 import (
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/gomlx/go-huggingface/tokenizers/api"
 )
 
 func TestThinkParserStreaming(t *testing.T) {
@@ -99,5 +102,50 @@ func TestChatTemplateFormatting(t *testing.T) {
 		"<|im_start|>assistant\n<think>\n\n</think>\n\n"
 	if got != want {
 		t.Errorf("FormatChat mismatch:\ngot:  %q\nwant: %q", got, want)
+	}
+}
+
+type stubTokenizer struct {
+	api.Tokenizer
+	tokens   map[string]int
+	encodeFn func(text string) []int
+}
+
+func (s *stubTokenizer) Encode(text string) []int                      { return s.encodeFn(text) }
+func (s *stubTokenizer) Decode(tokens []int) string                    { return "" }
+func (s *stubTokenizer) EncodeWithAnnotations(string) api.AnnotatedEncoding { return api.AnnotatedEncoding{} }
+func (s *stubTokenizer) SpecialTokenID(api.SpecialToken) (int, error)  { return 0, nil }
+func (s *stubTokenizer) With(api.EncodeOptions) error                  { return nil }
+func (s *stubTokenizer) TokenToID(tok string) (int, bool) {
+	id, ok := s.tokens[tok]
+	return id, ok
+}
+
+func TestEncodePromptRawPrependsMissingBOS(t *testing.T) {
+	const bosID = 2
+	r := &LLMRunner{
+		tokenizer: &stubTokenizer{
+			tokens: map[string]int{"<bos>": bosID},
+			encodeFn: func(text string) []int {
+				if strings.HasPrefix(text, "<bos>") {
+					return []int{bosID, 10, 20}
+				}
+				return []int{10, 20}
+			},
+		},
+		template: ChatTemplate{BOSPrefix: "<bos>"},
+	}
+
+	// Raw prompt missing BOS must have BOS prepended (Gemma 4 tokenizer.json behavior).
+	if got := r.encodePrompt("Question: 2+2", true); !slices.Equal(got, []int32{bosID, 10, 20}) {
+		t.Errorf("raw without BOS = %v, want [2 10 20]", got)
+	}
+	// Raw prompt already starting with BOS must not duplicate it.
+	if got := r.encodePrompt("<bos>Question: 2+2", true); !slices.Equal(got, []int32{bosID, 10, 20}) {
+		t.Errorf("raw with BOS = %v, want [2 10 20]", got)
+	}
+	// Non-raw formatted prompt relies on chat template's BOSPrefix (no extra prepend).
+	if got := r.encodePrompt("Question: 2+2", false); !slices.Equal(got, []int32{10, 20}) {
+		t.Errorf("non-raw = %v, want [10 20]", got)
 	}
 }
