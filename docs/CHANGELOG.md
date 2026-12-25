@@ -5,6 +5,8 @@ All notable changes to **Ollame** (`github.com/gomlx/ollame`) are documented in 
 ## Unreleased
 
 - 2026-12-25:
+  - `internal/config`, `internal/engine`, `cmd/ollame`:
+    - Defaulted KV-cache dtype to `Float16` for Float32-compute (quantized) GGUF models under `default_kv_dtype = auto` (matching Ollama's `OLLAMA_KV_CACHE_TYPE` default of `f16` while keeping unquantized BF16 models on `BFloat16`), and added server-wide `default_kv_dtype` (`server.conf`), `OLLAME_KV_CACHE_TYPE`/`OLLAMA_KV_CACHE_TYPE`, and `--kv-dtype` (`ollame serve`) overrides.
   - `internal/kvstore`, `internal/engine`:
     - Extended all three prefix KV-cache tiers (**Tier 1 VRAM → Tier 2 Host RAM → Tier 3 Async Disk**, `.kvcache` v2 format with backward-compatible v1 reader) to persist and restore speculative DFlash/DFlash2 drafter KV-caches (`PutWithDraft`, `PutOwnedOnDeviceWithDraft`, `LookupWithDraft`, `DraftOnDeviceOps`, `DraftMeta`, `DraftLookupRequest`).
     - Kept target and draft KV-cache restoration decoupled (preventing `ollama/ollama#20517`): when a prefix rewind slices the target KV-cache past a wrapped sliding-window draft cache, the target prefix cache is preserved and only the draft cache resets; multi-turn continuations align across the small trailing verify block (`<= BlockSize`) so both target and draft restore cleanly even post-wrap. Added 3-tier, rewind, mismatch, and v1 compatibility unit tests in `kvstore_test.go`.

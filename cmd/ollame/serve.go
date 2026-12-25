@@ -34,6 +34,7 @@ func cmdServe(args []string) error {
 	keepAliveFlag := fs.String("keep-alive", cfg.KeepAlive.String(), "Idle duration before unloading a model (e.g. 5m, 0, -1)")
 	maxLoadedFlag := fs.Int("max-loaded", cfg.MaxLoadedModels, "Maximum number of models kept loaded simultaneously")
 	numCtxFlag := fs.Int("num-ctx", cfg.DefaultNumCtx, "Default context window length")
+	kvDTypeFlag := fs.String("kv-dtype", cfg.DefaultKVDType, "Default KV-cache dtype ('auto', 'f16', 'bf16', 'f32'; 'auto' uses f16 for Float32-compute GGUFs)")
 	kvBlockFlag := fs.Int("kv-block-size", cfg.KVCacheBlockSize, "Token chunk size for rolling prefix KV-cache hashes")
 	kvVRAMFlag := fs.String("kv-max-vram", humanize.Bytes(cfg.KVCacheMaxVRAM), "Max on-device VRAM for Tier-1 prefix KV-cache (e.g. 512MiB, 0)")
 	kvMemFlag := fs.String("kv-max-memory", humanize.Bytes(cfg.KVCacheMaxMemory), "Max host RAM for Tier-2 prefix KV-cache (e.g. 2GiB, 0)")
@@ -58,6 +59,7 @@ func cmdServe(args []string) error {
 	}
 	cfg.MaxLoadedModels = *maxLoadedFlag
 	cfg.DefaultNumCtx = *numCtxFlag
+	cfg.DefaultKVDType = *kvDTypeFlag
 	cfg.KVCacheBlockSize = *kvBlockFlag
 	if b, err := config.ParseByteSize(*kvVRAMFlag); err != nil {
 		return fmt.Errorf("invalid --kv-max-vram: %w", err)

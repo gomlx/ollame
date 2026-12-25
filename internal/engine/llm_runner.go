@@ -107,13 +107,19 @@ func loadLLMRunner(
 			hfModel.WithDType(dt)
 		}
 	}
-	if modelCfg.KVDType != "" {
-		dt, err := parseFloatDType(modelCfg.KVDType)
+	kvDTypeSetting := strings.TrimSpace(modelCfg.KVDType)
+	if kvDTypeSetting == "" {
+		kvDTypeSetting = strings.TrimSpace(serverCfg.DefaultKVDType)
+	}
+	kvDTypeAuto := true
+	if kvDTypeSetting != "" {
+		dt, err := parseFloatDType(kvDTypeSetting)
 		if err != nil {
 			return nil, fmt.Errorf("model %q kv_dtype: %w", displayName, err)
 		}
 		if dt != dtypes.InvalidDType {
 			hfModel.WithKVCacheDType(dt)
+			kvDTypeAuto = false
 		}
 	}
 
@@ -160,10 +166,17 @@ func loadLLMRunner(
 	draftDisabled := draftSetting == "" || draftLower == "none" || draftLower == "off" || draftLower == "false"
 	draftAuto := draftLower == "auto" || draftLower == "#auto"
 
-	// Populate KV cache config once to check whether linear-attention layers are present
+	// Populate KV cache config once to check compute dtype and whether linear-attention layers are present
 	// (speculative draft decoding currently requires pure attention layers).
 	kvCfg := hfModel.KVCacheConfig()
 	tm := hfModel.CreateGoMLXModel(store.RootScope())
+	if kvDTypeAuto && hfModel.IsGGUF() && tm.DType == dtypes.Float32 {
+		// Match Ollama / llama.cpp's default f16 KV cache for Float32-compute (quantized) GGUF models,
+		// while preserving native BFloat16/Float16 KV caches on unquantized half-precision models.
+		hfModel.WithKVCacheDType(dtypes.Float16)
+		tm = hfModel.CreateGoMLXModel(store.RootScope())
+		kvCfg = hfModel.KVCacheConfig()
+	}
 	tm.PopulateKVCacheConfigs()
 
 	if !draftDisabled && !kvCfg.HasLinearLayers() && (!draftAuto || len(hfModel.DraftGGUFFiles()) > 0) {

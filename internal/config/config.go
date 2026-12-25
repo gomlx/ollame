@@ -161,6 +161,7 @@ type ServerConfig struct {
 	KeepAlive        time.Duration
 	MaxLoadedModels  int
 	DefaultNumCtx    int
+	DefaultKVDType   string
 	Draft            string
 	KVCacheBlockSize int
 	KVCacheMaxVRAM   int64
@@ -183,12 +184,20 @@ func DefaultServerConfig() *ServerConfig {
 	if v := strings.TrimSpace(os.Getenv("GOMLX_BACKEND")); v != "" {
 		backend = v
 	}
+	kvDType := "auto"
+	if v := strings.TrimSpace(os.Getenv("OLLAMA_KV_CACHE_TYPE")); v != "" {
+		kvDType = v
+	}
+	if v := strings.TrimSpace(os.Getenv("OLLAME_KV_CACHE_TYPE")); v != "" {
+		kvDType = v
+	}
 	return &ServerConfig{
 		Host:             host,
 		Backend:          backend,
 		KeepAlive:        DefaultKeepAlive,
 		MaxLoadedModels:  DefaultMaxLoadedModels,
 		DefaultNumCtx:    DefaultNumCtx,
+		DefaultKVDType:   kvDType,
 		Draft:            "auto",
 		KVCacheBlockSize: DefaultKVCacheBlockSize,
 		KVCacheMaxVRAM:   DefaultKVCacheMaxVRAM,
@@ -211,10 +220,12 @@ func LoadServerConfig(paths Paths) (*ServerConfig, error) {
 		return nil, fmt.Errorf("loading %s: %w", filePath, err)
 	}
 
-	// Environment variables explicitly set (non-empty) take precedence over server.conf for host & backend.
+	// Environment variables explicitly set (non-empty) take precedence over server.conf for host, backend & kv_dtype.
 	envHostSet := strings.TrimSpace(os.Getenv("OLLAME_HOST")) != "" ||
 		strings.TrimSpace(os.Getenv("OLLAMA_HOST")) != ""
 	envBackendSet := strings.TrimSpace(os.Getenv("GOMLX_BACKEND")) != ""
+	envKVDTypeSet := strings.TrimSpace(os.Getenv("OLLAME_KV_CACHE_TYPE")) != "" ||
+		strings.TrimSpace(os.Getenv("OLLAMA_KV_CACHE_TYPE")) != ""
 
 	for k, v := range kv {
 		switch strings.ToLower(k) {
@@ -244,6 +255,10 @@ func LoadServerConfig(paths Paths) (*ServerConfig, error) {
 				return nil, fmt.Errorf("%s: invalid %s %q", filePath, k, v)
 			}
 			cfg.DefaultNumCtx = n
+		case "default_kv_dtype", "kv_dtype":
+			if !envKVDTypeSet && v != "" {
+				cfg.DefaultKVDType = v
+			}
 		case "draft":
 			cfg.Draft = v
 		case "kv_cache_block_size":

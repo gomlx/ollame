@@ -54,6 +54,8 @@ func TestLoadServerAndModelConfig(t *testing.T) {
 	t.Setenv("OLLAME_HOST", "")
 	t.Setenv("OLLAMA_HOST", "")
 	t.Setenv("GOMLX_BACKEND", "")
+	t.Setenv("OLLAME_KV_CACHE_TYPE", "")
+	t.Setenv("OLLAMA_KV_CACHE_TYPE", "")
 
 	tmp := t.TempDir()
 	paths := Paths{
@@ -71,6 +73,7 @@ backend = cuda
 keep_alive = 10m
 max_loaded_models = 2
 default_num_ctx = 8192
+default_kv_dtype = f16
 kv_cache_block_size = 256
 kv_cache_max_memory = 4GiB
 kv_cache_max_disk = 32GiB
@@ -89,8 +92,8 @@ tiny = Qwen/Qwen3-0.6B
 	if srv.Host != "0.0.0.0:11435" || srv.Backend != "cuda" {
 		t.Errorf("unexpected host/backend: %q / %q", srv.Host, srv.Backend)
 	}
-	if srv.KeepAlive != 10*time.Minute || srv.MaxLoadedModels != 2 || srv.DefaultNumCtx != 8192 {
-		t.Errorf("unexpected timing/limits: %+v", srv)
+	if srv.KeepAlive != 10*time.Minute || srv.MaxLoadedModels != 2 || srv.DefaultNumCtx != 8192 || srv.DefaultKVDType != "f16" {
+		t.Errorf("unexpected timing/limits/kv_dtype: %+v", srv)
 	}
 	if srv.KVCacheBlockSize != 256 || srv.KVCacheMaxMemory != 4<<30 || srv.KVCacheMaxDisk != 32<<30 {
 		t.Errorf("unexpected kvcache settings: %+v", srv)
