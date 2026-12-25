@@ -24,7 +24,9 @@ Ultimately, it would be wonderful to have GoMLX as an optional inference engine 
 
 <img align="right" src="docs/ollame-race.png" alt="Ollame Mascot Racing (and winning!?)" width="240px"/>
 
-Yes! Here is a quick apples-to-apples benchmark of **Ollame** (pure-Go GoMLX `cuda` backend, `CGO_ENABLED=0`) against **Ollama `0.40.25`** (`llama.cpp` CUDA) on an NVIDIA RTX 5090 using `lm_eval` on **GSM8K** (5-shot, `--limit 100`, `temp=0`, `max_gen_toks=512`, `num_ctx=4096`):
+Yes — on **both GPU and CPU**, with zero CGo (`CGO_ENABLED=0`)! Below are apples-to-apples benchmarks of **Ollame** against **Ollama `0.40.25`** (`llama.cpp`) using `lm_eval` on **GSM8K** (5-shot, `temp=0`, `max_gen_toks=512`, `num_ctx=4096`, uncached prompts).
+
+### NVIDIA GPU (`cuda` backend — RTX 5090, `--limit 100`)
 
 | Model (Quant) | Engine | GSM8K (Strict / Flex) | Prefill (tok/s) | Decode (tok/s) | Wall (100 Q) |
 | :--- | :--- | :---: | ---: | ---: | ---: |
@@ -35,7 +37,23 @@ Yes! Here is a quick apples-to-apples benchmark of **Ollame** (pure-Go GoMLX `cu
 | **Muse Glimmer 1.5 30B** (`Q4_K_S` + DFlash2) | Ollama (`llama.cpp`) | 94.0% / 94.0% | 3,525.6 | 276.2 | 61.3 s |
 | | **Ollame (GoMLX CUDA)** | **95.0% / 95.0%** | **4,517.9** *(1.28×)* | **356.5** *(1.29×)* | **51.5 s** |
 
-Full methodology, hardware details, and reproducibility scripts: [`docs/benchmarks/ollame-cuda.md`](docs/benchmarks/ollame-cuda.md), [`docs/benchmarks/ollama-cuda.md`](docs/benchmarks/ollama-cuda.md), and [`docs/benchmarks/bench_gsm8k.py`](docs/benchmarks/bench_gsm8k.py).
+### CPU (`go` backend with `GOEXPERIMENT=simd` — AMD Ryzen 9 9950X3D, `--limit 20`)
+
+| Model (Quant) | Engine | GSM8K (Strict / Flex) | Prefill (tok/s) | Decode (tok/s) | Wall (20 Q) |
+| :--- | :--- | :---: | ---: | ---: | ---: |
+| **Qwen3.5 4B** (`Q4_K_M`) | Ollama (`llama.cpp` CPU) | 60.0% / 65.0% | 470.3 | **18.4** | **224.0 s** |
+| | **Ollame (GoMLX `go`)** | **75.0% / 70.0%** | **780.2** *(1.66×)* | 17.3 *(0.94×)* | 238.3 s |
+| **Gemma 4 E2B** (`BF16`) | Ollama (`llama.cpp` CPU) | 45.0% / 50.0% | **2,102.6** | 12.0 | 273.3 s |
+| | **Ollame (GoMLX `go`)** | **50.0% / 55.0%** | 1,448.6 *(0.69×)* | **12.4** *(1.04×)* | **205.7 s** *(1.33×)* |
+| **Muse Glimmer 1.5 30B** (`Q4_K_S` + DFlash2) | Ollama (`llama.cpp` CPU) | 90.0% / 90.0% | 74.0 | 10.8 | 437.2 s |
+| | **Ollame (GoMLX `go`)** | **90.0% / 90.0%** | **180.0** *(2.43×)* | **17.8** *(1.66×)* | **221.7 s** *(1.97×)* |
+
+Overall across all 60 CPU GSM8K questions, pure-Go Ollame finishes in **665.7 s** vs. Ollama's **934.4 s** (**1.40× faster**).
+
+Full methodology, hardware details, and reproducibility scripts:
+- **CUDA**: [`docs/benchmarks/ollame-cuda.md`](docs/benchmarks/ollame-cuda.md) vs. [`docs/benchmarks/ollama-cuda.md`](docs/benchmarks/ollama-cuda.md)
+- **CPU**: [`docs/benchmarks/ollame-cpu.md`](docs/benchmarks/ollame-cpu.md) vs. [`docs/benchmarks/ollama-cpu.md`](docs/benchmarks/ollama-cpu.md)
+- **Harness**: [`docs/benchmarks/bench_gsm8k.py`](docs/benchmarks/bench_gsm8k.py)
 
 **What's the catch?** GoMLX doesn't yet match Ollama (`llama.cpp`) in hardware coverage or breadth of supported models, ops, and quantization formats. That said, getting a new model supported and tuned in GoMLX has been surprisingly fast — so far, every model I've tried has matched or beaten Ollama (on both CPU and CUDA) within a day or two.
 
