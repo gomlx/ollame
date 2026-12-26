@@ -3,11 +3,11 @@ module github.com/gomlx/ollame
 go 1.27.4
 
 require (
-	github.com/gomlx/compute v0.1.46-0.20261226124825-dbe607f8a2ff
-	github.com/gomlx/compute-cuda v0.1.11-0.20261226125406-91715376a33c
-	github.com/gomlx/go-darwinml v0.1.24-0.20261226125414-528ae5a7e117
-	github.com/gomlx/go-huggingface v0.4.54-0.20261226125519-ee516e8600f4
-	github.com/gomlx/gomlx v0.28.53-0.20261226125459-22da0e6293c8
+	github.com/gomlx/compute v0.1.46
+	github.com/gomlx/compute-cuda v0.1.11
+	github.com/gomlx/go-darwinml v0.1.24
+	github.com/gomlx/go-huggingface v0.4.54
+	github.com/gomlx/gomlx v0.28.53
 )
 
 require (
