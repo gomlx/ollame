@@ -4,6 +4,12 @@ All notable changes to **Ollame** (`github.com/gomlx/ollame`) are documented in 
 
 ## Unreleased
 
+- 2026-12-26:
+  - `internal/kvstore`:
+    - Released on-device buffers (`Tensor.ToLocal()` / `Tensor.InvalidateOnDevice()`) immediately whenever KV-cache entries move to or are served from Tier-2 Host RAM (`demoteVRAMToHost`, Tier-2 RAM hits, and Tier-3 Disk → RAM promotions for both target and draft KV-caches), preventing host-RAM cache entries from pinning GPU VRAM after on-device slice/pad ops (even with `--kv-max-vram 0`) and avoiding a redundant host-to-host copy on Tier-1 → Tier-2 demotion. Added `TestTier2HostRAMReleasesOnDeviceBuffers`.
+  - `docs/benchmarks/`, `README.md`:
+    - Re-ran all GPU (`cuda`, `--limit 100`) and CPU (`go`, `--limit 20`) GSM8K benchmarks after `gomlx` PR #525 (prompt-token pruning before KV-shared layers), `compute` PR #132 (AVX-512 Direct-LHS BF16 GEMM & physical-core pinning), and the default `Float16` KV-cache for quantized GGUFs, and updated `ollame-cuda.md`, `ollame-cpu.md`, and `README.md` tables (Gemma 4 E2B prefill jumped to **63,201 tok/s** on CUDA [**2.28×** Ollama] and **4,147 tok/s** on CPU [**1.97×** Ollama]; Ollame now beats Ollama on prefill across all 3 models on both GPU and CPU).
+
 - 2026-12-25:
   - `internal/config`, `internal/engine`, `cmd/ollame`:
     - Defaulted KV-cache dtype to `Float16` for Float32-compute (quantized) GGUF models under `default_kv_dtype = auto` (matching Ollama's `OLLAMA_KV_CACHE_TYPE` default of `f16` while keeping unquantized BF16 models on `BFloat16`), and added server-wide `default_kv_dtype` (`server.conf`), `OLLAME_KV_CACHE_TYPE`/`OLLAMA_KV_CACHE_TYPE`, and `--kv-dtype` (`ollame serve`) overrides.

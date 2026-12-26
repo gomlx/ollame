@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/gomlx/compute"
@@ -753,4 +754,157 @@ func TestStoreV1DiskBackwardCompatibility(t *testing.T) {
 	if res.DraftKV != nil || res.DraftContextLen != 0 {
 		t.Fatalf("expected nil DraftKV for legacy v1 file, got len=%d", res.DraftContextLen)
 	}
+}
+
+func TestTier2HostRAMReleasesOnDeviceBuffers(t *testing.T) {
+	backend, err := compute.NewWithConfig("go")
+	if err != nil {
+		t.Fatalf("failed creating go backend: %v", err)
+	}
+	defer backend.Finalize()
+
+	cfg, kvA := makeTestKVCache(false)
+	_, kvB := makeTestKVCache(false)
+	defer finalizeTensors(kvA)
+	defer finalizeTensors(kvB)
+
+	draftCfg, draftKV := makeTestDraftKVCache(0, 4)
+	defer finalizeTensors(draftKV)
+
+	targetOps := kvcache.NewOnDeviceOps(backend, cfg)
+	draftOps := kvcache.NewOnDeviceOps(backend, draftCfg)
+	defer targetOps.Finalize()
+	defer draftOps.Finalize()
+
+	const (
+		fp      = "test-fp-tier2-hostonly"
+		draftFp = "draft=test-v1"
+	)
+	tokensA := []int32{1, 2, 3, 4, 5, 6, 7, 8}
+	tokensB := []int32{9, 10, 11, 12, 13, 14, 15, 16}
+
+	assertAllMemEntriesHostOnly := func(t *testing.T, s *Store, phase string, requireDetached bool) {
+		t.Helper()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.memLRU.Len() == 0 {
+			t.Fatalf("%s: expected at least one Tier-2 RAM entry", phase)
+		}
+		for el := s.memLRU.Front(); el != nil; el = el.Next() {
+			me := el.Value.(*memEntry)
+			for k, ten := range me.kv {
+				if ten == nil {
+					continue
+				}
+				if !ten.IsLocal() {
+					t.Fatalf("%s: Tier-2 target tensor %q missing local storage", phase, k)
+				}
+				if requireDetached && ten.IsOnDevice(0) {
+					t.Fatalf("%s: Tier-2 target tensor %q still attached to device", phase, k)
+				}
+				if !ten.IsShared() && ten.IsOnDevice(0) {
+					t.Fatalf("%s: Tier-2 target tensor %q still pinned in discrete device VRAM", phase, k)
+				}
+			}
+			for k, ten := range me.draftKV {
+				if ten == nil {
+					continue
+				}
+				if !ten.IsLocal() {
+					t.Fatalf("%s: Tier-2 draft tensor %q missing local storage", phase, k)
+				}
+				if requireDetached && ten.IsOnDevice(0) {
+					t.Fatalf("%s: Tier-2 draft tensor %q still attached to device", phase, k)
+				}
+				if !ten.IsShared() && ten.IsOnDevice(0) {
+					t.Fatalf("%s: Tier-2 draft tensor %q still pinned in discrete device VRAM", phase, k)
+				}
+			}
+		}
+	}
+
+	dir := t.TempDir()
+	// Compacted 8-token entry: target = 8*2*4*4*2 = 512 B, draft = 8*2*4*4*2 = 512 B (1024 B total).
+	// Size Tier-1 VRAM to hold exactly 1 entry so inserting B demotes A to Tier-2 RAM.
+	store, err := New(Options{
+		Dir:              dir,
+		BlockSize:        4,
+		MinPrefixTokens:  4,
+		MaxVRAMBytes:     1200,
+		MaxMemoryBytes:   1 << 20,
+		MaxDiskBytes:     4 << 20,
+		OnDeviceOps:      targetOps,
+		DraftOnDeviceOps: draftOps,
+	})
+	if err != nil {
+		t.Fatalf("New store failed: %v", err)
+	}
+
+	draftMeta := &DraftMeta{
+		KVCache:       draftCfg,
+		Fingerprint:   draftFp,
+		ContextLen:    8,
+		Sliceable:     true,
+		CompactSeqLen: 8,
+	}
+	if err := store.PutWithDraft(cfg, fp, tokensA, kvA, draftMeta, draftKV); err != nil {
+		t.Fatalf("PutWithDraft(A) failed: %v", err)
+	}
+	if err := store.PutWithDraft(cfg, fp, tokensB, kvB, draftMeta, draftKV); err != nil {
+		t.Fatalf("PutWithDraft(B) failed: %v", err)
+	}
+	store.FlushDisk()
+
+	// 1. After Tier-1 -> Tier-2 demotion, A's target and draft tensors must be completely detached local tensors.
+	assertAllMemEntriesHostOnly(t, store, "after-demotion", true)
+
+	// 2. Tier-2 RAM hit using on-device SliceAndPadForInference + PrepareForInference must
+	//    immediately release any temporary on-device copies on the cached Tier-2 tensors.
+	promptA := append(slices.Clone(tokensA), 99)
+	resMem, err := store.LookupWithDraft(cfg, fp, promptA, 16, &DraftLookupRequest{
+		KVCache:      draftCfg,
+		Fingerprint:  draftFp,
+		TargetSeqLen: 16,
+	})
+	if err != nil {
+		t.Fatalf("Tier-2 LookupWithDraft(A) failed: %v", err)
+	}
+	defer finalizeTensors(resMem.TargetKV)
+	defer finalizeTensors(resMem.DraftKV)
+	if resMem.Tier != HitMemory || resMem.PrefixLen != 8 || resMem.DraftKV == nil {
+		t.Fatalf("expected Tier-2 RAM hit with draft, got tier=%q prefix=%d draft=%v", resMem.Tier, resMem.PrefixLen, resMem.DraftKV != nil)
+	}
+	assertAllMemEntriesHostOnly(t, store, "after-tier2-hit", false)
+	store.Close()
+
+	// 3. Tier-3 Disk hit promoted into Tier-2 RAM with onDeviceOps must also be host-only.
+	reopened, err := New(Options{
+		Dir:              dir,
+		BlockSize:        4,
+		MinPrefixTokens:  4,
+		MaxVRAMBytes:     0,
+		MaxMemoryBytes:   1 << 20,
+		MaxDiskBytes:     4 << 20,
+		OnDeviceOps:      targetOps,
+		DraftOnDeviceOps: draftOps,
+	})
+	if err != nil {
+		t.Fatalf("reopen store failed: %v", err)
+	}
+	defer reopened.Close()
+
+	resDisk, err := reopened.LookupWithDraft(cfg, fp, promptA, 16, &DraftLookupRequest{
+		KVCache:      draftCfg,
+		Fingerprint:  draftFp,
+		TargetSeqLen: 16,
+	})
+	if err != nil {
+		t.Fatalf("Tier-3 LookupWithDraft(A) failed: %v", err)
+	}
+	defer finalizeTensors(resDisk.TargetKV)
+	defer finalizeTensors(resDisk.DraftKV)
+	if resDisk.Tier != HitDisk || resDisk.PrefixLen != 8 || resDisk.DraftKV == nil {
+		t.Fatalf("expected Tier-3 Disk hit with draft, got tier=%q prefix=%d draft=%v", resDisk.Tier, resDisk.PrefixLen, resDisk.DraftKV != nil)
+	}
+	assertAllMemEntriesHostOnly(t, reopened, "after-tier3-promote", false)
 }

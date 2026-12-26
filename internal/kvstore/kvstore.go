@@ -606,22 +606,24 @@ func (s *Store) demoteVRAMToHost(kvCfg *kvcache.KVCache, ev *vramEntry) {
 	if s.maxMemoryBytes <= 0 && !s.diskEnabled() {
 		return
 	}
-	hostKV, err := kvCfg.CompactTensors(ev.kv, len(ev.tokens))
-	if err != nil {
+	// ev.kv and ev.draftKV are already compacted on-device; ToLocal materializes local
+	// host storage and immediately calls InvalidateOnDevice() to release GPU/device VRAM
+	// without allocating a second redundant host copy.
+	if err := moveTensorsToLocal(ev.kv); err != nil {
 		slog.Debug("demoting VRAM KV entry to host failed", "error", err)
 		return
 	}
+	hostKV := ev.kv
+	ev.kv = nil
+
 	var hostDraft kvcache.KVCacheTensors
 	var draftFp string
 	var draftCtxLen int
 	var draftSliceable bool
 	if len(ev.draftKV) > 0 && ev.draftCfg != nil && ev.draftContextLen > 0 {
-		compactLen := ev.draftCompactSeqLen
-		if compactLen <= 0 {
-			compactLen = ev.draftContextLen
-		}
-		if dHost, dErr := ev.draftCfg.CompactTensors(ev.draftKV, compactLen); dErr == nil {
-			hostDraft = dHost
+		if dErr := moveTensorsToLocal(ev.draftKV); dErr == nil {
+			hostDraft = ev.draftKV
+			ev.draftKV = nil
 			draftFp = ev.draftFingerprint
 			draftCtxLen = ev.draftContextLen
 			draftSliceable = ev.draftSliceable
@@ -686,6 +688,10 @@ func (s *Store) insertHost(
 	draftSliceable bool,
 	compactedDraft kvcache.KVCacheTensors,
 ) {
+	// Ensure Tier-2 Host RAM entries never retain on-device buffers.
+	invalidateOnDeviceTensors(compacted)
+	invalidateOnDeviceTensors(compactedDraft)
+
 	entryBytes := kvCfg.ByteSize(compacted)
 	if len(compactedDraft) > 0 && draftCfg != nil {
 		entryBytes += draftCfg.ByteSize(compactedDraft)
@@ -1034,7 +1040,7 @@ func (s *Store) LookupWithDraft(
 		}
 
 		draftOut, draftCtxLen := s.prepareDraftForInference(
-			draftReq, e.draftKV, e.draftFingerprint, e.draftContextLen, e.draftSliceable, prefixLen,
+			draftReq, e.draftKV, e.draftFingerprint, e.draftContextLen, e.draftSliceable, prefixLen, false,
 		)
 		s.vramHits++
 		return LookupResult{
@@ -1059,6 +1065,9 @@ func (s *Store) LookupWithDraft(
 		var err error
 		if s.onDeviceOps != nil && targetSeqLen > 0 {
 			out, err = s.onDeviceOps.SliceAndPadForInference(e.kv, len(e.tokens), prefixLen, targetSeqLen)
+			// Immediately drop any temporary on-device buffers materialized on the Tier-2
+			// Host RAM entry so host-cached tensors never pin VRAM.
+			invalidateOnDeviceTensors(e.kv)
 		} else if prefixLen == len(e.tokens) {
 			out, err = kvCfg.CloneTensors(e.kv)
 		} else {
@@ -1069,7 +1078,7 @@ func (s *Store) LookupWithDraft(
 		}
 
 		draftOut, draftCtxLen := s.prepareDraftForInference(
-			draftReq, e.draftKV, e.draftFingerprint, e.draftContextLen, e.draftSliceable, prefixLen,
+			draftReq, e.draftKV, e.draftFingerprint, e.draftContextLen, e.draftSliceable, prefixLen, true,
 		)
 		s.memHits++
 		return LookupResult{
@@ -1098,6 +1107,8 @@ func (s *Store) LookupWithDraft(
 	var out kvcache.KVCacheTensors
 	if s.onDeviceOps != nil && targetSeqLen > 0 {
 		out, err = s.onDeviceOps.SliceAndPadForInference(loadedKV, hdr.NumTokens, prefixLen, targetSeqLen)
+		// Drop temporary on-device buffers before promoting loadedKV into Tier-2 Host RAM.
+		invalidateOnDeviceTensors(loadedKV)
 	} else if prefixLen == hdr.NumTokens {
 		out, err = kvCfg.CloneTensors(loadedKV)
 	} else {
@@ -1110,7 +1121,7 @@ func (s *Store) LookupWithDraft(
 	}
 
 	draftOut, draftCtxLen := s.prepareDraftForInference(
-		draftReq, loadedDraftKV, hdr.DraftFingerprint, hdr.DraftContextLen, hdr.DraftSliceable, prefixLen,
+		draftReq, loadedDraftKV, hdr.DraftFingerprint, hdr.DraftContextLen, hdr.DraftSliceable, prefixLen, true,
 	)
 
 	// Promote loaded full entry (target + draft) into Tier 2 (RAM) if it fits.
@@ -1165,6 +1176,7 @@ func (s *Store) prepareDraftForInference(
 	storedDraftCtxLen int,
 	storedDraftSliceable bool,
 	prefixLen int,
+	keepHostOnly bool,
 ) (kvcache.KVCacheTensors, int) {
 	if draftReq == nil || draftReq.KVCache == nil || len(storedDraftKV) == 0 || storedDraftCtxLen <= 0 {
 		return nil, 0
@@ -1186,6 +1198,9 @@ func (s *Store) prepareDraftForInference(
 
 	if s.draftOnDeviceOps != nil && draftReq.TargetSeqLen > 0 {
 		out, err := s.draftOnDeviceOps.PrepareForInference(storedDraftKV, draftReq.TargetSeqLen)
+		if keepHostOnly {
+			invalidateOnDeviceTensors(storedDraftKV)
+		}
 		if err != nil {
 			slog.Warn("on-device draft KV prepare failed; preserving target prefix cache", "error", err)
 			return nil, 0
@@ -1458,6 +1473,31 @@ func finalizeTensors(kv kvcache.KVCacheTensors) {
 	for _, t := range kv {
 		if t != nil {
 			t.FinalizeAll()
+		}
+	}
+}
+
+// moveTensorsToLocal ensures every tensor in kv is materialized in local host memory
+// and immediately releases any on-device buffer via InvalidateOnDevice().
+func moveTensorsToLocal(kv kvcache.KVCacheTensors) error {
+	for _, t := range kv {
+		if t == nil {
+			continue
+		}
+		if err := t.ToLocal(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// invalidateOnDeviceTensors releases any on-device buffers cached on host-backed tensors
+// in kv, ensuring Tier-2 (Host RAM) entries never pin device VRAM after being passed to
+// on-device slice/pad graphs.
+func invalidateOnDeviceTensors(kv kvcache.KVCacheTensors) {
+	for _, t := range kv {
+		if t != nil && t.HasLocal() {
+			_ = t.InvalidateOnDevice()
 		}
 	}
 }
