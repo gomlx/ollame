@@ -41,14 +41,14 @@ Yes — on **both GPU and CPU**, with zero CGo (`CGO_ENABLED=0`)! Below are appl
 
 | Model (Quant) | Engine | GSM8K (Strict / Flex) | Prefill (tok/s) | Decode (tok/s) | Wall (20 Q) |
 | :--- | :--- | :---: | ---: | ---: | ---: |
-| **Qwen3.5 4B** (`Q4_K_M`) | Ollama (`llama.cpp` CPU) | 60.0% / 65.0% | 470.3 | **18.4** | **224.0 s** |
-| | **Ollame (GoMLX `go`)** | **75.0% / 70.0%** | **780.2** *(1.66×)* | 17.3 *(0.94×)* | 238.3 s |
+| **Qwen3.5 4B** (`Q4_K_M`) | Ollama (`llama.cpp` CPU) | 60.0% / 65.0% | 470.3 | **18.4** | 224.0 s |
+| | **Ollame (GoMLX `go`)** | **75.0% / 75.0%** | **893.0** *(1.90×)* | 17.4 *(0.95×)* | **223.2 s** |
 | **Gemma 4 E2B** (`BF16`) | Ollama (`llama.cpp` CPU) | 45.0% / 50.0% | **2,102.6** | 12.0 | 273.3 s |
-| | **Ollame (GoMLX `go`)** | **50.0% / 55.0%** | 1,448.6 *(0.69×)* | **12.4** *(1.04×)* | **205.7 s** *(1.33×)* |
+| | **Ollame (GoMLX `go`)** | **50.0% / 55.0%** | 1,457.8 *(0.69×)* | **12.5** *(1.04×)* | **204.6 s** *(1.34×)* |
 | **Muse Glimmer 1.5 30B** (`Q4_K_S` + DFlash2) | Ollama (`llama.cpp` CPU) | 90.0% / 90.0% | 74.0 | 10.8 | 437.2 s |
 | | **Ollame (GoMLX `go`)** | **90.0% / 90.0%** | **180.0** *(2.43×)* | **17.8** *(1.66×)* | **221.7 s** *(1.97×)* |
 
-Overall across all 60 CPU GSM8K questions, pure-Go Ollame finishes in **665.7 s** vs. Ollama's **934.4 s** (**1.40× faster**).
+Overall across all 60 CPU GSM8K questions, pure-Go Ollame finishes in **649.5 s** vs. Ollama's **934.4 s** (**1.44× faster**).
 
 Full methodology, hardware details, and reproducibility scripts:
 - **CUDA**: [`docs/benchmarks/ollame-cuda.md`](docs/benchmarks/ollame-cuda.md) vs. [`docs/benchmarks/ollama-cuda.md`](docs/benchmarks/ollama-cuda.md)
