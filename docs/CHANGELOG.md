@@ -1,3 +1,5 @@
+## v0.1.1 - 2026-12-26
+
 # Changelog
 
 All notable changes to **Ollame** (`github.com/gomlx/ollame`) are documented in this file.
