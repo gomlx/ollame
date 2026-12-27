@@ -26,7 +26,9 @@ Ultimately, it would be wonderful to have GoMLX as an optional inference engine 
 
 Yes — on **both GPU and CPU**, with zero CGo (`CGO_ENABLED=0`)! Below are apples-to-apples benchmarks of **Ollame** against **Ollama `0.40.25`** (`llama.cpp`) using `lm_eval` on **GSM8K** (5-shot, `temp=0`, `max_gen_toks=512`, `num_ctx=4096`, uncached prompts).
 
-### NVIDIA GPU (`cuda` backend — RTX 5090, `--limit 100`)
+### NVIDIA GPU (`cuda` backend — RTX 5090 @ 400 W power limit, `--limit 100`)
+
+*(GPU power-limited to 400 W for more stable benchmarking.)*
 
 | Model (Quant) | Engine | GSM8K (Strict / Flex) | Prefill (tok/s) | Decode (tok/s) | E2E (tok/s) |
 | :--- | :--- | :---: | ---: | ---: | ---: |
