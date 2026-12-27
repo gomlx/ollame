@@ -18,6 +18,8 @@ Inspired by the proud bootleg heritage of **Abibas** sneakers and **Mike** sport
 
 Ultimately, it would be wonderful to have GoMLX as an optional inference engine inside Ollama itself — until then, there is **Ollame**.
 
+> [!Note]
+> If you have a model that you would like to see supported (or optimized), just open an issue.
 ---
 
 ## Wait — Can Pure Go Actually Be Fast?
