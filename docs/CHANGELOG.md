@@ -6,6 +6,16 @@ All notable changes to **Ollame** (`github.com/gomlx/ollame`) are documented in 
 
 ## Unreleased
 
+- 2026-12-28:
+  - `internal/engine`:
+    - Wired zero-extra-weight self-speculative `loop_draft` decoding (`mltransformer.LoopDrafter`, default `draft_loops=1`, `block_size=4`) into `LLMRunner` for looped models such as NVIDIA Dory2.0 (`draft = auto` or `draft = loop_draft`), generalized `LLMRunner.drafter` to `draft.Drafter`, and used `generate.KVCacheLinearVerifyModelFn` (`hfModel.ForwardSpeculative`) for lossless history-buffered linear-state verification.
+  - `docs/benchmarks/`, `README.md`:
+    - Re-ran Dory2.0 4B (`nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF`, `BF16` GGUF, `K=4` + `loop_draft`) GSM8K benchmarks on both CUDA (`--limit 100`, RTX 5090 @ 400 W: **88.0% / 88.0%** accuracy, **127.2 tok/s** decode, **99.0 tok/s** E2E gen, **5,023.9 tok/s** combined prefill, **103.3 s** wall time — **1.64× faster** than initial baseline) and CPU (`go` backend with `GOEXPERIMENT=simd`, `--limit 20`: **85.0% / 85.0%** accuracy, **281.5 tok/s** combined prefill, **5.2 tok/s** decode, **4.4 tok/s** E2E gen, **483.2 s** wall time), and updated `ollame-cuda.md`, `ollame-cpu.md`, and `README.md`.
+
+- 2026-12-27:
+  - `docs/benchmarks/`:
+    - Added `nvidia/NVIDIA-Nemotron-Labs-Dory2.0-4B-GGUF` (`BF16` GGUF, `K=4` loops, `BF16` KV) baseline CUDA GSM8K (`--limit 100`) benchmark results to `ollame-cuda.md` (**87.0% / 87.0%** strict/flexible accuracy, **5,184.2 tok/s** prefill, **72.2 tok/s** decode, **62.5 tok/s** E2E gen, **169.1 s** inference wall) and added it to the benchmark command in `ollame-cpu.md` (CPU numbers pending Dory2.0 / GDP optimizations).
+
 - 2026-12-26:
   - `internal/kvstore`:
     - Released on-device buffers (`Tensor.ToLocal()` / `Tensor.InvalidateOnDevice()`) immediately whenever KV-cache entries move to or are served from Tier-2 Host RAM (`demoteVRAMToHost`, Tier-2 RAM hits, and Tier-3 Disk → RAM promotions for both target and draft KV-caches), preventing host-RAM cache entries from pinning GPU VRAM after on-device slice/pad ops (even with `--kv-max-vram 0`) and avoiding a redundant host-to-host copy on Tier-1 → Tier-2 demotion. Added `TestTier2HostRAMReleasesOnDeviceBuffers`.

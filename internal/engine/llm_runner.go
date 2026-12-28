@@ -26,6 +26,7 @@ import (
 	"github.com/gomlx/gomlx/ml/model"
 	"github.com/gomlx/gomlx/ml/zoo/transformer/dflash"
 	"github.com/gomlx/gomlx/ml/zoo/transformer/generate"
+	"github.com/gomlx/gomlx/ml/zoo/transformer/generate/draft"
 	"github.com/gomlx/gomlx/ml/zoo/transformer/generate/sample"
 	"github.com/gomlx/ollame/internal/config"
 	"github.com/gomlx/ollame/internal/kvstore"
@@ -55,7 +56,7 @@ type LLMRunner struct {
 	draftKVCfg      *kvcache.KVCache
 	draftKVOnDevice *kvcache.OnDeviceOps
 	gen             *generate.Generator
-	drafter         *dflash.Drafter
+	drafter         draft.Drafter
 	embedExec       *model.Exec
 	kvStore         *kvstore.Store
 
@@ -152,11 +153,12 @@ func loadLLMRunner(
 		)
 	}
 
-	// Optional DFlash / DFlash2 speculative draft model.
+	// Optional speculative drafter: self-speculative loop_draft (e.g. Dory2.0) or DFlash / DFlash2.
 	var (
-		drafter           *dflash.Drafter
+		drafter           draft.Drafter
 		draftTargetLayers []int
 		draftGGUF         string
+		useLinearVerify   bool
 	)
 	draftSetting := strings.TrimSpace(modelCfg.Draft)
 	if draftSetting == "" {
@@ -165,9 +167,9 @@ func loadLLMRunner(
 	draftLower := strings.ToLower(draftSetting)
 	draftDisabled := draftSetting == "" || draftLower == "none" || draftLower == "off" || draftLower == "false"
 	draftAuto := draftLower == "auto" || draftLower == "#auto"
+	wantLoopDraft := draftLower == "loop_draft" || draftLower == "loop"
 
-	// Populate KV cache config once to check compute dtype and whether linear-attention layers are present
-	// (speculative draft decoding currently requires pure attention layers).
+	// Populate KV cache config once to check compute dtype and whether linear-attention layers are present.
 	kvCfg := hfModel.KVCacheConfig()
 	tm := hfModel.CreateGoMLXModel(store.RootScope())
 	if kvDTypeAuto && hfModel.IsGGUF() && tm.DType == dtypes.Float32 {
@@ -179,7 +181,43 @@ func loadLLMRunner(
 	}
 	tm.PopulateKVCacheConfigs()
 
-	if !draftDisabled && !kvCfg.HasLinearLayers() && (!draftAuto || len(hfModel.DraftGGUFFiles()) > 0) {
+	// Determine effective context window before configuring drafter initial sequence capacity.
+	numCtx := serverCfg.DefaultNumCtx
+	if modelCfg.NumCtx > 0 {
+		numCtx = modelCfg.NumCtx
+	}
+	if hfModel.Config.MaxPositionEmbeddings > 0 && numCtx > hfModel.Config.MaxPositionEmbeddings {
+		numCtx = hfModel.Config.MaxPositionEmbeddings
+	}
+	if numCtx < 128 {
+		numCtx = 4096
+	}
+
+	if !draftDisabled && (wantLoopDraft || (draftAuto && len(hfModel.DraftGGUFFiles()) == 0 && hfModel.CanLoopDraft() && hfModel.NumRecurrentLoops() > 1)) {
+		if !hfModel.CanLoopDraft() {
+			slog.Warn("loop_draft requested on unsupported model, continuing without drafting",
+				"model", displayName, "architecture", hfModel.Config.ModelType, "loops", hfModel.NumRecurrentLoops())
+		} else {
+			store.WithKeepUnusedOnDonate(true)
+			blockSize := 4 // 1 anchor + 3 speculated tokens (NVIDIA's recommended num_speculative_tokens=3)
+			if modelCfg.DraftBlock >= 2 {
+				blockSize = modelCfg.DraftBlock
+			}
+			initDraftSeqLen := min(numCtx, 4096)
+			ld := hfModel.NewLoopDrafter(store, 1, blockSize).
+				WithDonateStore(true).
+				WithInitSeqLen(initDraftSeqLen)
+			drafter = ld
+			useLinearVerify = true
+			draftGGUF = fmt.Sprintf("loop_draft(loops=1,block=%d)", blockSize)
+			slog.Info("enabled self-speculative loop_draft drafter",
+				"model", displayName,
+				"draft_loops", 1,
+				"target_loops", hfModel.NumRecurrentLoops(),
+				"block_size", blockSize,
+			)
+		}
+	} else if !draftDisabled && !kvCfg.HasLinearLayers() && (!draftAuto || len(hfModel.DraftGGUFFiles()) > 0) {
 		var (
 			dflashModel *transformer.DFlashModel
 			dErr        error
@@ -223,26 +261,19 @@ func loadLLMRunner(
 		}
 	}
 
-	// Determine effective context window.
-	numCtx := serverCfg.DefaultNumCtx
-	if modelCfg.NumCtx > 0 {
-		numCtx = modelCfg.NumCtx
-	}
-	if hfModel.Config.MaxPositionEmbeddings > 0 && numCtx > hfModel.Config.MaxPositionEmbeddings {
-		numCtx = hfModel.Config.MaxPositionEmbeddings
-	}
-	if numCtx < 128 {
-		numCtx = 4096
-	}
 	if int(attention.GlobalLayer) < len(kvCfg.MaxSeqLenPerLayerType) && kvCfg.MaxSeqLenPerLayerType[int(attention.GlobalLayer)] < numCtx {
 		kvCfg.MaxSeqLenPerLayerType[int(attention.GlobalLayer)] = numCtx
 	}
 
+	finalizeDrafter := func() {
+		if f, ok := drafter.(interface{ Finalize() }); ok {
+			f.Finalize()
+		}
+	}
+
 	tok, err := hfModel.GetTokenizer()
 	if err != nil {
-		if drafter != nil {
-			drafter.Finalize()
-		}
+		finalizeDrafter()
 		return nil, fmt.Errorf("loading tokenizer for %q: %w", repoSpec, err)
 	}
 
@@ -254,7 +285,21 @@ func loadLLMRunner(
 
 	// Build GoMLX generate.Generator wrapping hfModel.
 	var gen *generate.Generator
-	if drafter != nil {
+	if drafter != nil && useLinearVerify {
+		linearVerifyFn := generate.KVCacheLinearVerifyModelFn(func(
+			scope *model.Scope,
+			newTokens, position *graph.Node,
+			cache kvcache.KVCacheNodes,
+			commitIdx *graph.Node,
+			onlyLastTokenLogits bool,
+		) (*graph.Node, kvcache.KVCacheNodes) {
+			logits, _, updatedCache := hfModel.ForwardSpeculative(
+				scope, newTokens, position, nil, nil, cache, commitIdx, nil, onlyLastTokenLogits,
+			)
+			return logits, updatedCache
+		})
+		gen = generate.New(linearVerifyFn).WithDrafter(drafter)
+	} else if drafter != nil {
 		hiddenFn := generate.KVCacheHiddenModelFn(func(
 			scope *model.Scope,
 			newTokens, position *graph.Node,
@@ -305,40 +350,45 @@ func loadLLMRunner(
 	if modelCfg.KVCacheMaxDisk != nil {
 		maxDisk = *modelCfg.KVCacheMaxDisk
 	}
-	kvOnDevice := kvcache.NewOnDeviceOps(backend, kvCfg)
 	var (
+		kvOnDevice         *kvcache.OnDeviceOps
 		draftKVCfg         *kvcache.KVCache
 		draftKVOnDevice    *kvcache.OnDeviceOps
 		draftKVFingerprint string
+		kvs                *kvstore.Store
 	)
-	if drafter != nil {
-		draftKVCfg = drafter.KVCacheConfig()
-		draftKVOnDevice = kvcache.NewOnDeviceOps(backend, draftKVCfg)
-		dm := drafter.Model()
-		draftKVFingerprint = fmt.Sprintf("v1|draft=%s|dtype=%s|kvdtype=%s|blk=%d|sw=%d",
-			draftGGUF, dm.DType, draftKVCfg.EffectiveDType(dm.DType), dm.BlockSize, dm.SlidingWindow)
-	}
-	kvs, err := kvstore.New(kvstore.Options{
-		Dir:              kvDir,
-		BlockSize:        blockSize,
-		MaxVRAMBytes:     maxVRAM,
-		MaxMemoryBytes:   maxMem,
-		MaxDiskBytes:     maxDisk,
-		OnDeviceOps:      kvOnDevice,
-		DraftOnDeviceOps: draftKVOnDevice,
-	})
-	if err != nil {
-		if draftKVOnDevice != nil {
-			draftKVOnDevice.Finalize()
+	// History-buffered linear states (HistorySlots > 1 for speculative loop_draft) track a
+	// dynamic commit slot across verify rounds that kvstore prefix restore does not yet compact,
+	// so skip prefix kvstore when useLinearVerify is active on hybrid linear-attention models.
+	if !(useLinearVerify && kvCfg.HasLinearLayers()) {
+		kvOnDevice = kvcache.NewOnDeviceOps(backend, kvCfg)
+		if dflashDrafter, ok := drafter.(*dflash.Drafter); ok {
+			draftKVCfg = dflashDrafter.KVCacheConfig()
+			draftKVOnDevice = kvcache.NewOnDeviceOps(backend, draftKVCfg)
+			dm := dflashDrafter.Model()
+			draftKVFingerprint = fmt.Sprintf("v1|draft=%s|dtype=%s|kvdtype=%s|blk=%d|sw=%d",
+				draftGGUF, dm.DType, draftKVCfg.EffectiveDType(dm.DType), dm.BlockSize, dm.SlidingWindow)
 		}
-		if kvOnDevice != nil {
-			kvOnDevice.Finalize()
+		kvs, err = kvstore.New(kvstore.Options{
+			Dir:              kvDir,
+			BlockSize:        blockSize,
+			MaxVRAMBytes:     maxVRAM,
+			MaxMemoryBytes:   maxMem,
+			MaxDiskBytes:     maxDisk,
+			OnDeviceOps:      kvOnDevice,
+			DraftOnDeviceOps: draftKVOnDevice,
+		})
+		if err != nil {
+			if draftKVOnDevice != nil {
+				draftKVOnDevice.Finalize()
+			}
+			if kvOnDevice != nil {
+				kvOnDevice.Finalize()
+			}
+			gen.Finalize()
+			finalizeDrafter()
+			return nil, fmt.Errorf("initializing kvstore for %q: %w", displayName, err)
 		}
-		gen.Finalize()
-		if drafter != nil {
-			drafter.Finalize()
-		}
-		return nil, fmt.Errorf("initializing kvstore for %q: %w", displayName, err)
 	}
 
 	format := "safetensors"
@@ -470,7 +520,9 @@ func (r *LLMRunner) Close() {
 		r.gen = nil
 	}
 	if r.drafter != nil {
-		r.drafter.Finalize()
+		if f, ok := r.drafter.(interface{ Finalize() }); ok {
+			f.Finalize()
+		}
 		r.drafter = nil
 	}
 	if r.embedExec != nil {
@@ -574,11 +626,11 @@ func (r *LLMRunner) runPrompt(
 	}
 	if r.kvStore != nil {
 		var draftReq *kvstore.DraftLookupRequest
-		if r.drafter != nil && r.draftKVCfg != nil {
+		if kvd, ok := r.drafter.(draft.KVCacheDrafter); ok && r.draftKVCfg != nil {
 			draftReq = &kvstore.DraftLookupRequest{
 				KVCache:      r.draftKVCfg,
 				Fingerprint:  r.draftKVFingerprint,
-				TargetSeqLen: r.drafter.TargetSeqLen(targetSeqLen),
+				TargetSeqLen: kvd.TargetSeqLen(targetSeqLen),
 				MaxGapTokens: r.drafter.BlockSize(),
 			}
 		}
@@ -645,13 +697,13 @@ func (r *LLMRunner) runPrompt(
 			capturedDraftKV = nil
 			capturedDraftLen = 0
 			var draftMeta *kvstore.DraftMeta
-			if r.drafter != nil && r.draftKVCfg != nil && len(draftKV) > 0 && draftLen > 0 {
+			if kvd, ok := r.drafter.(draft.KVCacheDrafter); ok && r.draftKVCfg != nil && len(draftKV) > 0 && draftLen > 0 {
 				draftMeta = &kvstore.DraftMeta{
 					KVCache:       r.draftKVCfg,
 					Fingerprint:   r.draftKVFingerprint,
 					ContextLen:    draftLen,
-					Sliceable:     r.drafter.IsSliceable(draftLen),
-					CompactSeqLen: r.drafter.CompactSeqLen(draftLen),
+					Sliceable:     kvd.IsSliceable(draftLen),
+					CompactSeqLen: kvd.CompactSeqLen(draftLen),
 				}
 			}
 			accepted := r.kvStore.PutOwnedOnDeviceWithDraft(r.kvCfg, r.kvFingerprint, committedTokens, kv, draftMeta, draftKV)

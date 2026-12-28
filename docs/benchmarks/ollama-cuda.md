@@ -7,7 +7,7 @@ Benchmark results for **Ollama** (`0.40.25`, `llama.cpp` CUDA runner) evaluated 
 | Component | Details |
 |---|---|
 | **Engine** | Ollama `0.40.25` (`llamacpp` CUDA runner, 100% GPU offload verified via `/api/ps`) |
-| **GPU** | NVIDIA GeForce RTX 5090 (32,607 MiB VRAM, Driver `620.73.04`) |
+| **GPU** | NVIDIA GeForce RTX 5090 (32,607 MiB VRAM, 400 W power limit for more stable benchmarking, Driver `620.73.04`) |
 | **CPU** | AMD Ryzen 9 9950X3D 16-Core Processor |
 | **OS** | Linux `7.3.0-11-generic` (`x86_64`) |
 | **Harness** | `lm_eval 0.4.13` via [bench_gsm8k.py](bench_gsm8k.py) |

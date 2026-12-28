@@ -40,8 +40,9 @@ Yes — on **both GPU and CPU**, with zero CGo (`CGO_ENABLED=0`)! Below are appl
 | | **Ollame (GoMLX CUDA)** | **49.0% / 52.0%** | **63,201.1** *(2.28×)* | **256.1** *(1.04×)* | **243.4** *(1.07×)* |
 | **Muse Glimmer 1.5 30B** (`Q4_K_S` + DFlash2) | Ollama (`llama.cpp`) | 94.0% / 94.0% | 3,525.6 | 276.2 | 156.4 |
 | | **Ollame (GoMLX CUDA)** | **95.0% / 95.0%** | **4,682.9** *(1.33×)* | **372.4** *(1.35×)* | **203.3** *(1.30×)* |
+| **Dory2.0 4B** (`BF16`, `K=4` + `loop_draft`) | **Ollame (GoMLX CUDA)** | **88.0% / 88.0%** | 5,023.9 | 127.2 | 99.0 |
 
-Overall across all 300 GPU GSM8K questions, pure-Go Ollame finishes in **147.9 s** vs. Ollama's **172.0 s** (**1.16× faster**).
+Overall across the 3 shared models (300 GPU GSM8K questions), pure-Go Ollame finishes in **147.9 s** vs. Ollama's **172.0 s** (**1.16× faster**). *(Ollama `0.40.25` does not yet support Dory2.0.)*
 
 ### CPU (`go` backend with `GOEXPERIMENT=simd` — AMD Ryzen 9 9950X3D, `--limit 20`)
 
@@ -53,8 +54,9 @@ Overall across all 300 GPU GSM8K questions, pure-Go Ollame finishes in **147.9 s
 | | **Ollame (GoMLX `go`)** | 40.0% / 45.0% | **4,146.7** *(1.97×)* | **12.6** *(1.05×)* | **12.4** *(1.07×)* |
 | **Muse Glimmer 1.5 30B** (`Q4_K_S` + DFlash2) | Ollama (`llama.cpp` CPU) | 90.0% / 90.0% | 74.0 | 10.8 | 5.0 |
 | | **Ollame (GoMLX `go`)** | **90.0% / 90.0%** | **187.3** *(2.53×)* | **17.8** *(1.66×)* | **10.2** *(2.03×)* |
+| **Dory2.0 4B** (`BF16`, `K=4` + `loop_draft`) | **Ollame (GoMLX `go`)** | **85.0% / 85.0%** | 281.5 | 5.2 | 4.4 |
 
-Overall across all 60 CPU GSM8K questions, pure-Go Ollame finishes in **714.1 s** vs. Ollama's **934.4 s** (**1.31× faster**).
+Overall across the 3 shared models (60 CPU GSM8K questions), pure-Go Ollame finishes in **714.1 s** vs. Ollama's **934.4 s** (**1.31× faster**).
 *(E2E tok/s = total generated tokens / total sequential inference wall time, including prefill and HTTP overhead.)*
 
 Full methodology, hardware details, and reproducibility scripts:
